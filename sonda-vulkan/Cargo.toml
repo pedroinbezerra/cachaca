@@ -1,0 +1,12 @@
+[package]
+name = "sonda-vulkan"
+version = "0.1.0"
+edition = "2024"
+description = "Sonda: endereços de GPU e descritores em memória no Vulkan (ponto 1)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+ash = "0.38"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }

@@ -1,0 +1,9 @@
+[package]
+name = "sonda-esparsa"
+version = "0.1.0"
+edition = "2024"
+description = "Sonda: trocar o nível de detalhe recriando a textura ou só ligando páginas esparsas"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+ash = "=0.38.0"

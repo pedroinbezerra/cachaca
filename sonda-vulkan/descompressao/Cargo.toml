@@ -1,0 +1,8 @@
+[package]
+name = "descomp"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+ash = "0.38"
+larp-deflate = { path = "../../vodka/crates/larp-deflate" }
+[workspace]

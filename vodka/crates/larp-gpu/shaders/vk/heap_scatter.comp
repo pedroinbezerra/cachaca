@@ -1,0 +1,22 @@
+#version 460
+// `HEAP_SCATTER_HLSL` of `src/host.rs` with buffer pointers. Build:
+// glslangValidator -V --target-env vulkan1.3 heap_scatter.comp -o heap_scatter.spv
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 64) in;
+struct Entry { uint src_off, dst_off, len_dw, pad; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Entries { Entry v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Source { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Heap { uint v[]; };
+layout(push_constant, std430) uniform P {
+    Entries entries;
+    Source src;
+    Heap dst;
+    uint base_entry, entry_count;
+} p;
+void main() {
+    uint idx = p.base_entry + gl_WorkGroupID.x;
+    if (idx >= p.entry_count) return;
+    Entry e = p.entries.v[idx];
+    for (uint i = gl_LocalInvocationIndex; i < e.len_dw; i += 64)
+        p.dst.v[(e.dst_off >> 2) + i] = p.src.v[(e.src_off >> 2) + i];
+}

@@ -1,0 +1,12 @@
+#version 460
+// O brilho do quadro, pela metade do tamanho; e cada nível, do anterior.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D de;
+layout(set = 0, binding = 3) uniform writeonly image2D para;
+layout(push_constant) uniform P { vec2 inv; ivec2 grade; int modo; } p;
+void main() {
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(i, p.grade))) return;
+    vec3 c = textureLod(de, (vec2(i) + 0.5) / vec2(p.grade), 0).rgb;
+    imageStore(para, i, vec4(p.modo != 0 ? dot(c, vec3(0.299, 0.587, 0.114)) : c.r));
+}

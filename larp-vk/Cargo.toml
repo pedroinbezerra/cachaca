@@ -1,0 +1,9 @@
+[package]
+name = "larp-vk"
+version = "0.1.0"
+edition = "2024"
+description = "Base Vulkan própria: dispositivo, memória, tabelas e shaders, sem D3D12"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+ash = "0.38"

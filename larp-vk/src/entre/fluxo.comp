@@ -1,0 +1,54 @@
+#version 460
+// O movimento visto do meio do caminho: para cada bloco do quadro novo, o
+// deslocamento que faz o anterior e o seguinte concordarem ali. Assim todo
+// bloco tem resposta, sem buracos. Do nível mais grosso ao mais fino.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D antes;
+layout(set = 0, binding = 1) uniform sampler2D depois;
+layout(set = 0, binding = 2) uniform sampler2D grosso;
+layout(set = 0, binding = 3) uniform writeonly image2D para;
+layout(push_constant) uniform P { vec2 inv; ivec2 grade; int modo; } p;
+
+float custo(vec2 c, vec2 v) {
+    float s = 0;
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++) {
+            vec2 q = c + (vec2(x, y) - 3.5) * p.inv;
+            s += abs(textureLod(antes, q - v * 0.5, 0).r - textureLod(depois, q + v * 0.5, 0).r);
+        }
+    return s / 64;
+}
+vec2 melhor;
+float menor;
+void tenta(vec2 c, vec2 v, vec2 perto) {
+    // Entre iguais, o que se move como os vizinhos.
+    float k = custo(c, v) + 0.0008 * length((v - perto) / p.inv);
+    if (k < menor) { menor = k; melhor = v; }
+}
+void main() {
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(i, p.grade))) return;
+    vec2 c = (vec2(i) + 0.5) / vec2(p.grade);
+    menor = 1e9;
+    melhor = vec2(0);
+    if (p.modo == 1) {
+        for (int y = -6; y <= 6; y++)
+            for (int x = -6; x <= 6; x++) tenta(c, vec2(x, y) * p.inv, vec2(0));
+    } else {
+        vec2 g = 1.0 / vec2(textureSize(grosso, 0)), perto = textureLod(grosso, c, 0).xy;
+        tenta(c, perto, perto);
+        tenta(c, vec2(0), perto);
+        for (int k = 0; k < 4; k++) {
+            vec2 d = vec2((k & 1) * 2 - 1, (k & 2) - 1);
+            tenta(c, textureLod(grosso, c + d * g * 0.75, 0).xy, perto);
+        }
+        vec2 base = melhor;
+        for (int y = -1; y <= 1; y++)
+            for (int x = -1; x <= 1; x++) if (x != 0 || y != 0) tenta(c, base + vec2(x, y) * p.inv, perto);
+        if (p.modo == 2) {
+            base = melhor;
+            for (int k = 0; k < 4; k++) tenta(c, base + vec2[](vec2(.5, 0), vec2(-.5, 0), vec2(0, .5), vec2(0, -.5))[k] * p.inv, perto);
+        }
+    }
+    imageStore(para, i, vec4(melhor, menor, 0));
+}

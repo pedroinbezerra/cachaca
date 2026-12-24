@@ -1,0 +1,26 @@
+#version 460
+// `SHADER` of `src/detile_gpu.rs` with buffer pointers. Build:
+// glslangValidator -V --target-env vulkan1.3 detile.comp -o detile.spv
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tiled { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Linear { uint v[]; };
+layout(push_constant, std430) uniform P {
+    Tiled tiled;
+    Linear linear;
+    uint width, height, row_pitch, bpe;
+    uint block_w_log2, block_h_log2, blocks_per_row, block_bytes;
+    uint xs[8];
+    uint ys[8];
+} p;
+void main() {
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= p.width || y >= p.height) return;
+    uint src = (((y >> p.block_h_log2) * p.blocks_per_row) + (x >> p.block_w_log2)) * p.block_bytes;
+    for (uint i = 0; i < 8; i++) {
+        if ((x & (1u << i)) != 0) src |= p.xs[i];
+        if ((y & (1u << i)) != 0) src |= p.ys[i];
+    }
+    uint from = src >> 2, to = (y * p.row_pitch + x * p.bpe) >> 2;
+    for (uint i = 0; i < p.bpe >> 2; i++) p.linear.v[to + i] = p.tiled.v[from + i];
+}

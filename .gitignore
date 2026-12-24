@@ -1,0 +1,25 @@
+target/
+target-*/
+*.log
+*.exe
+*.dll
+*.pdb
+*.dmp
+vkd3d-proton.cache*
+ferramentas/resultados.txt
+# Nunca arquivos do jogo, saves nem capturas.
+*.rpf
+*.xvd
+*.xs
+/jogo/
+/saves/
+# Anotações e registros locais das sessões.
+/caixa-preta/
+/ideias-*.md
+/mudancas-*.txt
+/*.png
+/*.log
+/jogar-vulkan.sh
+/progresso.sh
+/ferramentas/s.log
+/.claude/

@@ -1,0 +1,17 @@
+[package]
+name = "lancador"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Launcher mínimo para jogos de Xbox no Linux (runtime vodka)"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+rfd = "0.18"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

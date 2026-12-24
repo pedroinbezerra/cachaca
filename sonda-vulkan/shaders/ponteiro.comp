@@ -1,0 +1,16 @@
+#version 460
+// Teste 3: o shader lê a memória do "console" só com aritmética de ponteiro:
+// endereço = base da janela + deslocamento do console. Sem descritores.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64s { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out { uint v[]; };
+layout(push_constant) uniform P { uint64_t base; U64s offsets; Out saida; uint count; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    U32 alvo = U32(p.base + p.offsets.v[i]);
+    p.saida.v[i] = alvo.v;
+}
