@@ -1458,6 +1458,7 @@ impl Hub {
                 hub.poll(&mut auto, &mut reports);
             }
         });
+        // (Apart: the host's rumble call can block, and would hold up the readings.)
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             let mut last = Feedback::default();

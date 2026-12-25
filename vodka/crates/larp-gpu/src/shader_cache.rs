@@ -280,12 +280,8 @@ fn source_stamp(settings: &[u8; 32], warp: bool) -> [u8; 32] {
     static NORMALIZED: OnceLock<[u8; 32]> = OnceLock::new();
     let normalized = NORMALIZED.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
-        for file in larp_shader::sources().iter().copied().chain([
-            include_str!("../../larp-shader/translation_format.rs"),
-            include_str!("shader_cache.rs"),
-        ]) {
-            hash_source_normalized(&mut hash, file);
-        }
+        // The translator's own files are in `key::SOURCES_DIGEST` below.
+        hash_source_normalized(&mut hash, include_str!("shader_cache.rs"));
         *hash.finalize().as_bytes()
     });
     let mut hash = blake3::Hasher::new();

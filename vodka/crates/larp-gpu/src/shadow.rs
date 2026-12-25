@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::core::Interface;
 
 use crate::host::{HostList, host};
 
@@ -453,7 +454,9 @@ pub(crate) static MAPPED_READ: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]
 /// Counts `bytes` read by the CPU from a mapped copy, for `caller` of
 /// [`MAPPED_READ`].
 fn mapped_read(caller: usize, bytes: usize) {
-    MAPPED_READ[caller].fetch_add(bytes as u64, Ordering::Relaxed);
+    if cfg!(feature = "diagnostics") {
+        MAPPED_READ[caller].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
 }
 
 /// What can lose or spoil bytes shaders wrote between their submission
@@ -1356,6 +1359,7 @@ type Job = Box<dyn FnOnce() + Send>;
 struct Workers {
     batches: Mutex<std::collections::VecDeque<Arc<dyn WideTask>>>,
     more: std::sync::Condvar,
+    count: usize,
 }
 
 /// Type-erased batch whose items are claimed by the caller and the worker pool.
@@ -1422,10 +1426,15 @@ impl<T: Send, F: Fn(T) + Sync> WideBatch<T, F> {
     }
 }
 
+/// The items a thread takes at a time from a batch of `total`.
+fn wide_chunk(total: usize) -> usize {
+    (total / 16).clamp(1, 4)
+}
+
 impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch<T, F> {
     fn run(&self, stop_when: Option<&AtomicUsize>) -> usize {
         let total = self.items.len();
-        let chunk = (total / 16).clamp(1, 4);
+        let chunk = wide_chunk(total);
         let mut ran = 0;
         while !stop_when.is_some_and(|left| left.load(Ordering::Acquire) == 0) {
             let start = self.next.fetch_add(chunk, Ordering::Relaxed);
@@ -1497,9 +1506,10 @@ fn workers() -> &'static Workers {
     let workers = WORKERS.get_or_init(|| Workers {
         batches: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
+        count: (crate::host::effective_frame_threads() / 4).clamp(2, 6),
     });
     STARTED.call_once(|| {
-        let n = (crate::host::effective_frame_threads() / 4).clamp(2, 6);
+        let n = workers.count;
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
@@ -1543,10 +1553,14 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     let started = std::time::Instant::now();
 
     let workers = workers();
+    let chunks = items.len().div_ceil(wide_chunk(items.len()));
     let batch = Arc::new(WideBatch::new(items, work));
     let task: Arc<dyn WideTask> = batch.clone();
     workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
-    workers.more.notify_all();
+    // One chunk is this thread's; a helper woken for none would only sleep again.
+    for _ in 0..(chunks - 1).min(workers.count) {
+        workers.more.notify_one();
+    }
 
     while batch.remaining.load(Ordering::Acquire) > 0 {
         let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3107,7 +3121,9 @@ impl Shadow {
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
-        BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+        if cfg!(feature = "diagnostics") {
+            BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+        }
         if self.mapped {
             mapped_read(0, taken);
         }
@@ -3213,11 +3229,13 @@ impl Shadow {
     fn compared(&self, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
-        let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
-        BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
-        BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
-        if !self.window && self.len >= 1 << 20 {
-            BACK_CLASS[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+        if cfg!(feature = "diagnostics") {
+            let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
+            BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
+            BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
+            if !self.window && self.len >= 1 << 20 {
+                BACK_CLASS[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -3944,7 +3962,7 @@ impl Shadow {
         for (a, b) in plan.runs {
             bytes += self.copy(a, b);
         }
-        if marks.is_some() {
+        if cfg!(feature = "diagnostics") && marks.is_some() {
             COLD_SKIP[0].fetch_add(plan.walked as u64, Ordering::Relaxed);
             COLD_SKIP[1].fetch_add(plan.passed as u64, Ordering::Relaxed);
         }
@@ -4035,10 +4053,12 @@ impl Shadow {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
+                #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
             let plain = |(a, b)| {
+                #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 self.copy(a, b)
             };
@@ -4797,10 +4817,66 @@ impl OwnedSend {
 struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
+    /// `VODKA_LE_FORA=1`: sends queued whose bytes are still being read.
+    filling: u32,
+    /// [`owned_sends`] waits for those: no more are queued unread meanwhile,
+    /// so the wait ends.
+    taking: bool,
+}
+
+/// Told when [`Sends::filling`] reaches zero.
+static OWNED_FILLED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// `VODKA_LE_FORA=1` (off by default): an upload takes its place in the queue
+/// under [`OWNED_SENDS`] and reads title memory with it let go.
+fn read_outside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_LE_FORA").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A queued send whose bytes are being read. Dropped once they are, or as a
+/// panic unwinds, which takes the send back out: the count never stays up.
+struct Filling<'a> {
+    queue: &'a Mutex<Sends>,
+    filled: &'a std::sync::Condvar,
+    /// The send's place in upload memory.
+    upload: *mut std::ffi::c_void,
+    offset: u64,
+}
+
+impl Drop for Filling<'_> {
+    fn drop(&mut self) {
+        let mut s = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if std::thread::panicking()
+            && let Some(at) = s.sends.iter().position(|x| x.upload.as_raw() == self.upload && x.offset == self.offset)
+        {
+            let send = s.sends.remove(at);
+            s.staging.taken(send.arena, 0);
+        }
+        s.filling -= 1;
+        if s.filling == 0 {
+            self.filled.notify_all();
+        }
+    }
+}
+
+/// `sends` once every queued send has its bytes.
+fn wait_filled<'a>(
+    mut sends: std::sync::MutexGuard<'a, Sends>,
+    filled: &std::sync::Condvar,
+) -> std::sync::MutexGuard<'a, Sends> {
+    if sends.filling > 0 {
+        sends.taking = true;
+        sends = filled.wait_while(sends, |s| s.filling > 0).unwrap_or_else(|e| e.into_inner());
+        sends.taking = false;
+    }
+    sends
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
+    filling: 0,
+    taking: false,
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
 
@@ -4868,7 +4944,9 @@ fn first_sends(
 /// card ahead of the next submission's lists ([`owned_sends`];
 /// `Host::small_send`). The piece is cut, the bytes read and the upload
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
-/// bytes, whichever threads make them. Upload memory is made with the lock
+/// bytes, whichever threads make them. (With `VODKA_LE_FORA=1` the place in
+/// the queue is taken there and the bytes read after it, so a later place
+/// still reads later.) Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
     // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
@@ -4952,10 +5030,53 @@ fn owned_upload_held(
     shadow: Arc<Shadow>,
     why: Upload,
 ) {
+    // (A readback object stays: what it was sent is noted beside its bytes,
+    // in the order of the queue.)
+    if read_outside() && shadow.readback.is_none() && !sends.taking {
+        owned_upload_outside(sends, piece, shadow, why);
+        return;
+    }
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    fill_upload(&shadow, why, into);
+    let dst_at = shadow.base_offset();
+    // A close transfers its lookup reference to the queue. Only first use
+    // needs another reference because lookup also returns the copy.
+    objdirect::queued(&shadow);
+    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, len, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// [`owned_upload_held`] for `VODKA_LE_FORA=1`: the send queued first, its
+/// bytes read with [`OWNED_SENDS`] let go. Until they are, [`owned_sends`]
+/// takes nothing, and the copy marked pending takes no write in place.
+fn owned_upload_outside(
+    mut sends: std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: Arc<Shadow>,
+    why: Upload,
+) {
+    let len = shadow.len;
+    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    let place = upload.as_raw();
+    let dst_at = shadow.base_offset();
+    objdirect::queued(&shadow);
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, dst_at, offset, len, arena });
+    sends.filling += 1;
+    OWNED_WAITING.store(true, Ordering::Release);
+    drop(sends);
+    let _filling = Filling { queue: &OWNED_SENDS, filled: &OWNED_FILLED, upload: place, offset };
+    // SAFETY: the upload memory's mapping, `len` bytes at least; the queued
+    // send holds it and is not taken before `_filling` drops.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    fill_upload(&shadow, why, into);
+}
+
+/// The bytes of title memory under `shadow`, now, into its upload memory.
+fn fill_upload(shadow: &Shadow, why: Upload, into: &mut [u8]) {
+    let len = shadow.len;
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4964,8 +5085,13 @@ fn owned_upload_held(
             };
             // A post-cut fallback can race a reserved first write. Wait for
             // its stores to drain before taking a later snapshot.
-            let _writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
+            let writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
             write_object(object, why, into);
+            // What the copy holds from then on is known at its next write
+            // in place alone.
+            if let Some(mut empty) = writing {
+                empty.forget();
+            }
         }
         None => {
             // A readback object: what goes up is what the layer left on the
@@ -4988,12 +5114,6 @@ fn owned_upload_held(
             }
         }
     }
-    let dst_at = shadow.base_offset();
-    // A close transfers its lookup reference to the queue. Only first use
-    // needs another reference because lookup also returns the copy.
-    objdirect::queued(&shadow);
-    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -5002,15 +5122,18 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
-/// The uploads waiting, in the order they were made, taken by submission
+/// The uploads waiting, in the order they were made (each with its bytes:
+/// waited for), taken by submission
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = wait_filled(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()), &OWNED_FILLED);
     OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
+    // (The next ones find room for as many, without growing under the lock.)
+    let room = Vec::with_capacity(s.sends.len());
+    let sends = std::mem::replace(&mut s.sends, room);
     for send in &sends {
         s.staging.taken(send.arena, number);
         objdirect::taken(&send.copy, number);
@@ -7990,5 +8113,39 @@ mod range_bookkeeping_tests {
         list.reserve_exact(most + 1);
         drop(list);
         assert_eq!(Scratch::take(&WATCH_SCRATCH).capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod filling_tests {
+    use super::{Filling, Sends, wait_filled};
+    use std::sync::{Condvar, Mutex};
+
+    #[test]
+    fn a_take_waits_for_every_send_being_read_even_through_a_panic() {
+        let queue = Mutex::new(Sends {
+            sends: Vec::new(),
+            staging: crate::staging::Staging::new("test", crate::bufobj::upload_memory),
+            filling: 2,
+            taking: false,
+        });
+        let filled = Condvar::new();
+        let filling = || Filling { queue: &queue, filled: &filled, upload: std::ptr::null_mut(), offset: 0 };
+        std::thread::scope(|scope| {
+            let taker = scope.spawn(|| wait_filled(queue.lock().unwrap(), &filled).filling);
+            while !queue.lock().unwrap().taking {
+                std::thread::yield_now();
+            }
+            drop(filling());
+            assert!(!taker.is_finished());
+            let read = filling();
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _read = read;
+                panic!("in the read");
+            }))
+            .is_err());
+            assert_eq!(taker.join().unwrap(), 0);
+        });
+        assert!(!queue.lock().unwrap().taking);
     }
 }

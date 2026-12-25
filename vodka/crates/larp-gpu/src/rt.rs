@@ -723,8 +723,12 @@ fn transient_limit(tight: bool, pressure: u32, figures: Option<crate::cardmem::F
     }
 }
 
+/// Presented frames a spare may go unused before the sweep lets it go.
+const TRANSIENT_IDLE_FRAMES: u64 = 600;
+
 struct TransientSpares<T> {
-    buffers: Vec<(u64, T)>,
+    /// (capacity, the frame it was returned in, buffer).
+    buffers: Vec<(u64, u64, T)>,
     bytes: u64,
 }
 
@@ -736,12 +740,12 @@ impl<T> TransientSpares<T> {
     fn take(&mut self, need: u64) -> Option<(u64, T)> {
         let largest = need.saturating_mul(4).max(256 << 10);
         let index = self.buffers.iter().enumerate()
-            .filter(|(_, (cap, _))| (need..=largest).contains(cap))
-            .min_by_key(|(_, (cap, _))| *cap)
+            .filter(|(_, (cap, ..))| (need..=largest).contains(cap))
+            .min_by_key(|(_, (cap, ..))| *cap)
             .map(|(i, _)| i)?;
-        let spare = self.buffers.swap_remove(index);
-        self.bytes -= spare.0;
-        Some(spare)
+        let (cap, _, buffer) = self.buffers.swap_remove(index);
+        self.bytes -= cap;
+        Some((cap, buffer))
     }
 
     fn put(&mut self, cap: u64, buffer: T, limit: u64) -> Option<T> {
@@ -749,8 +753,21 @@ impl<T> TransientSpares<T> {
             return Some(buffer);
         }
         self.bytes += cap;
-        self.buffers.push((cap, buffer));
+        self.buffers.push((cap, crate::frame::current(), buffer));
         None
+    }
+
+    /// The spares not asked for since [`TRANSIENT_IDLE_FRAMES`] before `frame`,
+    /// for the caller to let go.
+    fn idle(&mut self, frame: u64) -> Vec<T> {
+        let bytes = &mut self.bytes;
+        self.buffers
+            .extract_if(.., |(_, at, _)| frame.saturating_sub(*at) >= TRANSIENT_IDLE_FRAMES)
+            .map(|(cap, _, buffer)| {
+                *bytes -= cap;
+                buffer
+            })
+            .collect()
     }
 }
 
@@ -772,6 +789,15 @@ fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64) {
         std::mem::replace(&mut *pools, [const { TransientSpares::new() }; 3])
     };
     drop(drained);
+}
+
+/// What a burst of builds left behind goes; released outside the lock.
+fn drain_idle_transients<T>(pools: &Mutex<TransientPools<T>>, frame: u64) {
+    let idle: Vec<T> = {
+        let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
+        pools.iter_mut().flat_map(|p| p.idle(frame)).collect()
+    };
+    drop(idle);
 }
 
 /// Sample before taking the pool lock. Drain all kinds together and release
@@ -973,6 +999,9 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
 /// one a replacement declares.
 fn count(hash: &str, what: usize) {
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -2300,6 +2329,7 @@ fn take_stale_tables<T>(
 pub(crate) fn trim_live_tables() {
     if made().is_some() {
         trim_transients();
+        drain_idle_transients(&TRANSIENT_POOLS, crate::frame::current());
     }
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
     if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
@@ -4263,8 +4293,9 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     if copies.is_empty() {
         return;
     }
-    let before = scoped_uav_barriers(copies.iter().flat_map(|c| [&c.old.resource, &c.new.resource]));
-    let after = scoped_uav_barriers(copies.iter().map(|c| &c.new.resource));
+    let ours = crate::motor::vulkan();
+    let before = compaction_barriers(ours, copies.iter().flat_map(|c| [&c.old.resource, &c.new.resource]));
+    let after = compaction_barriers(ours, copies.iter().map(|c| &c.new.resource));
     crate::host::trail(|| {
         let from: u64 = copies.iter().map(|c| c.old.len).sum();
         let to: u64 = copies.iter().map(|c| c.size).sum();
@@ -6275,7 +6306,7 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod uav_barrier_tests {
-    use super::{build_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
+    use super::{build_barriers, compaction_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource};
 
     /// Whether `barrier` is the global UAV barrier (`pResource` null).
@@ -6316,6 +6347,9 @@ mod uav_barrier_tests {
         assert_eq!(fallback[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
         assert!(is_global(&fallback[0]));
         assert!(scoped_uav_barriers(std::iter::empty::<&ID3D12Resource>()).is_empty());
+        for ours in [false, true] {
+            assert!(compaction_barriers(ours, std::iter::empty::<&ID3D12Resource>()).is_empty());
+        }
         let global = uav_barrier();
         assert_eq!(global.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
         assert!(is_global(&global));
@@ -6804,6 +6838,19 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
         }
     }
     barriers
+}
+
+/// The barriers around compaction copies. Our own motor (`ours`) takes every
+/// buffer's UAV barrier for the same global wait, so one stands for them all;
+/// none for no resources.
+fn compaction_barriers<'a>(
+    ours: bool, resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if ours {
+        resources.into_iter().next().map(|_| uav_barrier()).into_iter().collect()
+    } else {
+        scoped_uav_barriers(resources)
+    }
 }
 
 /// [`scoped_uav_barriers`], or the single global UAV barrier when no
@@ -8996,6 +9043,21 @@ mod prebuilt_tests {
         }
         f.used = f.budget;
         assert_eq!(transient_limit(false, 0, Some(f)), 0);
+    }
+
+    #[test]
+    fn transient_spares_left_unused_are_let_go() {
+        let mut spares = TransientSpares::new();
+        assert_eq!(spares.put(256, 1, 1 << 20), None);
+        assert_eq!(spares.put(512, 2, 1 << 20), None);
+        // The first as if returned long before the second.
+        let at = spares.buffers[1].1;
+        (spares.buffers[0].1, spares.buffers[1].1) = (at, at + 1);
+        assert!(spares.idle(at + TRANSIENT_IDLE_FRAMES - 1).is_empty());
+        assert_eq!(spares.idle(at + TRANSIENT_IDLE_FRAMES), [1]);
+        assert_eq!(spares.bytes, 512);
+        assert_eq!(spares.idle(at + TRANSIENT_IDLE_FRAMES + 1), [2]);
+        assert_eq!(spares.bytes, 0);
     }
 
     #[test]

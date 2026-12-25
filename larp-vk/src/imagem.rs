@@ -5,14 +5,14 @@
 use crate::{Base, R, formato::{self, *}, memoria::{Classe, Lugar, Memoria, Pedaco}};
 use ash::vk;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dim {
     D1,
     D2,
     D3,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Pedido {
     pub dxgi: u32,
     pub dim: Dim,
@@ -69,6 +69,10 @@ pub struct Medida {
     pub tipos: u32,
 }
 
+/// O que a placa já respondeu, por descrição (`None`: recusa). A resposta
+/// nunca muda.
+pub type Medidas = std::sync::Mutex<std::collections::HashMap<(Pedido, vk::ImageCreateFlags), Option<Medida>>>;
+
 impl Base {
     /// As filas usam os recursos sem passar a posse: eles são de todas.
     pub fn unicas(&self) -> Familias {
@@ -103,7 +107,7 @@ impl Base {
             cria |= C::TYPE_2D_ARRAY_COMPATIBLE;
         }
         let vistas = formato::vistas(p.dxgi);
-        let mut lista = vk::ImageFormatListCreateInfo::default().view_formats(&vistas);
+        let mut lista = vk::ImageFormatListCreateInfo::default().view_formats(vistas);
         let q = self.unicas();
         let i = vk::ImageCreateInfo::default()
             .flags(cria)
@@ -131,25 +135,35 @@ impl Base {
             && i.mip_levels <= m.max_mip_levels && i.array_layers <= m.max_array_layers && m.sample_counts.contains(i.samples)
     }
     pub fn mede(&self, p: &Pedido, mais: vk::ImageCreateFlags) -> R<Medida> {
+        let sabida = self.medidas.lock().unwrap().get(&(*p, mais)).copied();
+        let m = match sabida {
+            Some(m) => m,
+            None => {
+                let m = self.pergunta(p, mais)?;
+                self.medidas.lock().unwrap().insert((*p, mais), m);
+                m
+            }
+        };
+        m.ok_or_else(|| "a placa recusa a imagem".into())
+    }
+    fn pergunta(&self, p: &Pedido, mais: vk::ImageCreateFlags) -> R<Option<Medida>> {
         self.descreve(p, mais, |i, _| {
             if !self.aceita(i) {
-                return Err("a placa recusa a imagem".into());
+                return Ok(None);
             }
             let mut n = vk::MemoryRequirements2::default();
             // SAFETY: só pergunta, por uma descrição que a placa aceita.
             unsafe { self.dev.get_device_image_memory_requirements(&vk::DeviceImageMemoryRequirements::default().create_info(i), &mut n) };
             let n = n.memory_requirements;
-            Ok(Medida { tamanho: n.size, alinha: n.alignment, tipos: n.memory_type_bits })
+            Ok(Some(Medida { tamanho: n.size, alinha: n.alignment, tipos: n.memory_type_bits }))
         })
     }
     /// Sem memória: quem chama a liga antes do primeiro uso.
     /// # Safety
     /// Quem chama destrói a imagem.
     pub unsafe fn imagem_nua(&self, p: Pedido, mais: vk::ImageCreateFlags) -> R<Imagem> {
+        self.mede(&p, mais)?;
         self.descreve(&p, mais, |i, f| {
-            if !self.aceita(i) {
-                return Err("a placa recusa a imagem".into());
-            }
             // SAFETY: a placa aceita a descrição.
             Ok(Imagem { imagem: unsafe { self.dev.create_image(i, None)? }, pedaco: None, formato: f, pedido: p })
         })

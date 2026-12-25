@@ -5,7 +5,7 @@ use ash::vk;
 use larp_vk::raiz::{Faixa, Fixo, Param, Raiz, TODOS};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_POINTER};
 use windows::Win32::Graphics::{Direct3D::ID3DBlob, Direct3D12::*};
 use windows::core::{Error, GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement};
@@ -150,7 +150,7 @@ pub fn cria(b: &[u8]) -> Result<ID3D12RootSignature> {
     if let Some(p) = std::env::var_os("VODKA_TEMPOS") {
         let _ = std::fs::write(std::path::Path::new(&p).join(format!("{marca:016x}.raiz")), b);
     }
-    let a: ID3D12RootSignature = AssinaturaCom { dentro: Assinatura { raiz: Arc::new(raiz), layout }, marca, presos: Presos::default() }.into();
+    let a: ID3D12RootSignature = AssinaturaCom { dentro: Assinatura { raiz: Box::leak(Box::new(raiz)), layout }, marca, presos: Presos::default() }.into();
     feitas.insert(rts.to_vec(), a.clone());
     Ok(a)
 }

@@ -1492,7 +1492,7 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
-#[repr(align(128))]
+#[repr(align(64))]
 struct Stripe(std::sync::atomic::AtomicU64);
 // A 64-slot stride made unrelated descriptors 2 KiB apart contend on
 // the same writer. Mix in the page of slots too, so equal offsets in

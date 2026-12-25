@@ -1,0 +1,21 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint PASSO = 1;   // palavras de uma entrada a outra
+layout(constant_id = 1) const uint PALAVRA = 0; // onde fica a palavra, dentro da entrada
+layout(constant_id = 2) const uint MAPA = 0;    // passa por um mapa no caminho
+layout(buffer_reference, scalar) readonly buffer U { uint v[]; };
+layout(buffer_reference, scalar) readonly buffer D { vec4 v[]; };
+layout(buffer_reference, scalar) writeonly buffer O { vec4 v[]; };
+layout(push_constant, scalar) uniform P { U tabela; U mapa; D dados; O sai; uint objeto; };
+void main() {
+    vec4 s = vec4(0);
+    for (uint k = 0; k < 12; k++) {
+        uint i = tabela.v[k * PASSO + PALAVRA];
+        if (MAPA != 0) i = mapa.v[i];
+        s += dados.v[i * 4 + (gl_GlobalInvocationID.x & 3)];
+    }
+    if (gl_LocalInvocationIndex == 0) sai.v[objeto] = s;
+}

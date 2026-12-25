@@ -6,8 +6,7 @@ fn main() {}
 fn main() {
     use ash::vk::{self, AccessFlags2 as A, BufferUsageFlags as U, DescriptorType as T, ImageUsageFlags as I, MemoryPropertyFlags as M, PipelineStageFlags2 as S, ShaderStageFlags as E};
     use larp_vk::{Base, fila::*, imagem::*, lista::*, memoria::Memoria, pipeline::*, raiz::*, shader::converte};
-    use std::sync::Arc;
-    unsafe {
+        unsafe {
         let b = Base::nova(1 << 20, 2048).unwrap();
         let m = Memoria::nova(b.dev.clone(), b.mem, 1 << 30);
         let ram = M::HOST_VISIBLE | M::HOST_COHERENT;
@@ -19,14 +18,14 @@ fn main() {
         dados.dados.add(128).cast::<[u32; 4]>().write([2, 1, 1, 0]);
         dados.dados.add(144).cast::<u32>().write(1);
         let fixo = Fixo { estagio: PS, reg: 0, espaco: 0, desc: vk::SamplerCreateInfo::default() };
-        let raiz = Arc::new(Raiz::nova(vec![
+        let raiz = solta(Raiz::nova(vec![
             (VS, Param::Constantes { reg: 0, espaco: 0, palavras: 5 }),
             (VS, Param::Endereco { classe: 't', reg: 0, espaco: 1 }),
             (PS, Param::Tabela(vec![Faixa { classe: 't', reg: 3, espaco: 2, quantos: 2, inicio: 1 }])),
             (PS, Param::Constantes { reg: 0, espaco: 0, palavras: 5 }),
         ], vec![fixo]).unwrap());
         let lay = raiz.layout(&b).unwrap();
-        let rc = Arc::new(Raiz::nova(vec![(TODOS, Param::Constantes { reg: 0, espaco: 0, palavras: 1 }), (TODOS, Param::Endereco { classe: 'u', reg: 0, espaco: 0 })], vec![]).unwrap());
+        let rc = solta(Raiz::nova(vec![(TODOS, Param::Constantes { reg: 0, espaco: 0, palavras: 1 }), (TODOS, Param::Endereco { classe: 'u', reg: 0, espaco: 0 })], vec![]).unwrap());
         let layc = rc.layout(&b).unwrap();
         let conv = |d: &[u8], r: &Raiz| converte(d, r, &[]).expect("conversão");
         let (vs, ps, ms) = (conv(include_bytes!("cena.vs.dxil"), &raiz), conv(include_bytes!("cena.ps.dxil"), &raiz), conv(include_bytes!("cena.ms.dxil"), &raiz));
@@ -36,7 +35,7 @@ fn main() {
             estagios: e, layout: lay, alvos: &[28], fundo: 40, mistura: &mist, alfa_cobre: false,
             profundidade: Profundidade { liga: true, escreve: true, compara: 2, ..Default::default() },
             raster: Raster { linhas: false, corte: 3, frente_anti: false, desvio: [0.; 3], recorta: true },
-            amostras: 1, mascara: !0, topologia: vk::PrimitiveTopology::TRIANGLE_LIST, atributos: &[], buffers: &[],
+            amostras: 1, mascara: !0, topologia: vk::PrimitiveTopology::TRIANGLE_LIST, atributos: &[], buffers: &[], repete: &[],
         }).unwrap();
         let (pv, pm) = (faz(&[(E::VERTEX, &vs), (E::FRAGMENT, &ps)]), faz(&[(E::MESH_EXT, &ms), (E::FRAGMENT, &ps)]));
         let base = Pedido { dxgi: 28, dim: Dim::D2, largura: 64, altura: 64, fundo: 1, mips: 1, amostras: 1, alvo: true, profundidade: false, escrita: false };
@@ -69,7 +68,7 @@ fn main() {
         l.vistas(&[vk::Viewport { x: 0., y: 0., width: 64., height: 64., min_depth: 0., max_depth: 1. }]);
         l.recortes(&[ext.into()]);
         l.topologia(vk::PrimitiveTopology::TRIANGLE_LIST, false);
-        l.raiz(false, &raiz, lay);
+        l.raiz(false, raiz, lay);
         l.pipeline(false, pv);
         l.indices(dados.buffer, 64, vk::IndexType::UINT16);
         l.endereco(false, 1, dados.endereco);
@@ -86,7 +85,7 @@ fn main() {
         l.constantes(false, 3, 0, &[1f32.to_bits(); 4]);
         l.malha_indireta((dados.buffer, 128), Some((dados.buffer, 144)), 4, 12); // quadrante de cima à direita, azul
         l.barreira(tudo, tudo);
-        l.raiz(true, &rc, layc);
+        l.raiz(true, rc, layc);
         l.pipeline(true, cs);
         l.constantes(true, 0, 0, &[9]);
         l.endereco(true, 1, dados.endereco + 4096);
@@ -107,4 +106,9 @@ fn main() {
         println!("cena: {erros} pixels errados de 4096; amostras {:x} {:x} {:x}", px(5, 5), px(50, 5), px(50, 50));
         std::process::exit(i32::from(erros != 0));
     }
+}
+
+/// A assinatura vive até o fim, como no jogo.
+fn solta<T>(x: T) -> &'static T {
+    Box::leak(Box::new(x))
 }

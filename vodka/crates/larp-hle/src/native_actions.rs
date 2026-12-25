@@ -749,7 +749,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 TRIGGER_CONTEXT.store(triggers as u8, Ordering::Release);
                 tracing::info!(?triggers, "native actions: trigger minigame context switched");
             }
-            if due_scan {
+            if due_scan && tracing::enabled!(tracing::Level::DEBUG) {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
             }
             if context as u8 != STICK_CONTEXT.swap(context as u8, Ordering::Release) {

@@ -14,16 +14,6 @@ const TRANSLATE: u16 = 2;
 /// About [`DELAY`] a frame on the card, with nothing beside it.
 const CARD: u16 = 3;
 const ORDER: [u16; 6] = [0, SUBMIT, 0, TRANSLATE, 0, CARD];
-/// Bits of the ways to read less memory: a table's views are asked of the
-/// memory before the walk reaches them, and a view of nothing is told from
-/// its entry alone.
-const AHEAD: u16 = 4;
-const EMPTY: u16 = 8;
-/// A use of a kept view reads its one-line brief (`descriptor::stage`'s
-/// `Brief`) in place of the whole view.
-const COMPACT: u16 = 16;
-/// The order of `VODKA_ALTERNAR=2`, which compares those.
-const ORDER_READS: [u16; 6] = [0, AHEAD | EMPTY, 0, COMPACT, 0, AHEAD | EMPTY | COMPACT];
 /// Bytes the CPU sends go into the card's memory, mapped
 /// (`crate::staging`), in place of the PC's.
 const VRAM: u16 = 32;
@@ -47,6 +37,26 @@ const ORDER_COPIES: [u16; 6] = [0, VK_COPIES, 0, VK_COPIES, 0, VK_COPIES];
 const TOGETHER: u16 = 512;
 /// The order of `VODKA_ALTERNAR=6`.
 const ORDER_TOGETHER: [u16; 6] = [0, TOGETHER, 0, TOGETHER, 0, TOGETHER];
+/// An object's blocks that are empty, and written so before, are not written
+/// again (`crate::shadow`'s `objdirect`).
+const SKIP_EMPTY: u16 = 1024;
+/// The order of `VODKA_ALTERNAR=7`.
+const ORDER_EMPTY: [u16; 6] = [0, SKIP_EMPTY, 0, SKIP_EMPTY, 0, SKIP_EMPTY];
+/// The views a list named are remembered in more places (`crate::draw`'s
+/// `StagedMemo`).
+const WIDE_MEMO: u16 = 2048;
+/// The order of `VODKA_ALTERNAR=8`.
+const ORDER_MEMO: [u16; 6] = [0, WIDE_MEMO, 0, WIDE_MEMO, 0, WIDE_MEMO];
+/// A use of a view the title placed in a texture's memory stands for the
+/// list, as any other texture view's does (`crate::draw`'s `readable`).
+const PLACED: u16 = 4096;
+/// The order of `VODKA_ALTERNAR=9`: with the wider memo, as they work together.
+const ORDER_PLACED: [u16; 6] = [0, PLACED | WIDE_MEMO, 0, PLACED | WIDE_MEMO, 0, PLACED | WIDE_MEMO];
+/// A texture written in a list ends what the list knows of its own views
+/// only (`crate::draw`'s `Seen`).
+const ONE: u16 = 8192;
+/// The order of `VODKA_ALTERNAR=10`.
+const ORDER_ONE: [u16; 6] = [0, ONE, 0, ONE, 0, ONE];
 const DELAY: Duration = Duration::from_millis(4);
 const SLOWER: f64 = 0.4;
 const STRETCH: Duration = Duration::from_secs(6);
@@ -68,17 +78,20 @@ static PUT_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VODKA_ALTERNAR").is_ok_and(|v| matches!(v.trim(), "1" | "2" | "3" | "4" | "5" | "6")))
+    *ON.get_or_init(|| std::env::var("VODKA_ALTERNAR").is_ok_and(|v| matches!(v.trim(), "1" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10")))
 }
 
 fn order() -> &'static [u16; 6] {
     static CHOSEN: OnceLock<&[u16; 6]> = OnceLock::new();
     CHOSEN.get_or_init(|| match std::env::var("VODKA_ALTERNAR").as_deref().map(str::trim) {
-        Ok("2") => &ORDER_READS,
         Ok("3") => &ORDER_VRAM,
         Ok("4") => &ORDER_SENDS,
         Ok("5") => &ORDER_COPIES,
         Ok("6") => &ORDER_TOGETHER,
+        Ok("7") => &ORDER_EMPTY,
+        Ok("8") => &ORDER_MEMO,
+        Ok("9") => &ORDER_PLACED,
+        Ok("10") => &ORDER_ONE,
         _ => &ORDER,
     })
 }
@@ -107,6 +120,54 @@ pub(crate) fn sends_together() -> bool {
         || !*COMPARED.get_or_init(|| std::env::var("VODKA_ALTERNAR").is_ok_and(|v| v.trim() == "6"))
 }
 
+/// Always, but with `VODKA_PULA_VAZIOS=0` and in the unchanged stretches of
+/// `VODKA_ALTERNAR=7`.
+#[inline]
+pub(crate) fn skips_empty() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    NOW.load(Relaxed) & SKIP_EMPTY != 0
+        || *ALWAYS.get_or_init(|| {
+            let is = |name, value| std::env::var(name).is_ok_and(|v: String| v.trim() == value);
+            !is("VODKA_ALTERNAR", "7") && !is("VODKA_PULA_VAZIOS", "0")
+        })
+}
+
+/// Always, but with `VODKA_ATALHO_LARGO=0` and in the unchanged stretches of
+/// `VODKA_ALTERNAR=8`.
+#[inline]
+pub(crate) fn wide_memo() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    NOW.load(Relaxed) & WIDE_MEMO != 0
+        || *ALWAYS.get_or_init(|| {
+            let is = |name, value| std::env::var(name).is_ok_and(|v: String| v.trim() == value);
+            !is("VODKA_ALTERNAR", "8") && !is("VODKA_ALTERNAR", "9") && !is("VODKA_ATALHO_LARGO", "0")
+        })
+}
+
+/// Always, but with `VODKA_TEXTURA_FIRME=0` and in the unchanged stretches of
+/// `VODKA_ALTERNAR=9`.
+#[inline]
+pub(crate) fn remembers_placed() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    NOW.load(Relaxed) & PLACED != 0
+        || *ALWAYS.get_or_init(|| {
+            let is = |name, value| std::env::var(name).is_ok_and(|v: String| v.trim() == value);
+            !is("VODKA_ALTERNAR", "9") && !is("VODKA_TEXTURA_FIRME", "0")
+        })
+}
+
+/// Always, but with `VODKA_ESQUECE_UMA=0` and in the unchanged stretches of
+/// `VODKA_ALTERNAR=10`.
+#[inline]
+pub(crate) fn forgets_one() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    NOW.load(Relaxed) & ONE != 0
+        || *ALWAYS.get_or_init(|| {
+            let is = |name, value| std::env::var(name).is_ok_and(|v: String| v.trim() == value);
+            !is("VODKA_ALTERNAR", "10") && !is("VODKA_ESQUECE_UMA", "0")
+        })
+}
+
 #[inline(always)]
 pub(crate) fn hands_over() -> bool {
     NOW.load(Relaxed) & HANDED != 0
@@ -115,21 +176,6 @@ pub(crate) fn hands_over() -> bool {
 #[inline(always)]
 pub(crate) fn sends_eagerly() -> bool {
     NOW.load(Relaxed) & EAGER != 0
-}
-
-#[inline(always)]
-pub(crate) fn asks_ahead() -> bool {
-    NOW.load(Relaxed) & AHEAD != 0
-}
-
-#[inline(always)]
-pub(crate) fn tells_empty() -> bool {
-    NOW.load(Relaxed) & EMPTY != 0
-}
-
-#[inline(always)]
-pub(crate) fn compact() -> bool {
-    NOW.load(Relaxed) & COMPACT != 0
 }
 
 /// True once a frame while `mode` is on.
@@ -190,10 +236,6 @@ pub(crate) struct Stretch {
 
 impl Stretch {
     pub(crate) fn new(now: Instant) -> Self {
-        // Without the comparison: all three ways stay on.
-        if std::env::var("VODKA_LEITURAS").is_ok_and(|v| v.trim() == "1") {
-            NOW.store(AHEAD | EMPTY | COMPACT, Relaxed);
-        }
         Stretch { began: now, step: 0, times: Vec::new(), draws: 0, thin_us: 0 }
     }
 
@@ -222,14 +264,16 @@ impl Stretch {
                 TRANSLATE => "translate",
                 CARD => "card",
                 0 => "nothing",
-                COMPACT => "compact",
                 VRAM => "vram",
                 HANDED => "handed",
                 EAGER => "eager",
                 VK_COPIES => "vk_copies",
                 TOGETHER => "together",
-                mode if mode & COMPACT == 0 => "reads",
-                _ => "all",
+                SKIP_EMPTY => "skip_empty",
+                WIDE_MEMO => "wide_memo",
+                ONE => "one_texture",
+                // `ORDER_PLACED` sets two bits.
+                _ => "placed",
             },
             frames = self.times.len(),
             mean_ms = format_args!("{mean:.2}"),

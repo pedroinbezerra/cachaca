@@ -156,6 +156,16 @@ fn main() {
     }
     let mut b = cc::Build::new();
     setup(&mut b);
+    // The Rust side's CPU (`target-cpu=x86-64-v3`) does not reach cc; no FMA
+    // contraction, so the floats stay as the plain build computes them.
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if x86 && features.split(',').any(|f| f == "avx2") {
+        if b.get_compiler().is_like_clang_cl() {
+            b.flag("/clang:-march=x86-64-v3").flag("/clang:-ffp-contract=off");
+        } else if !msvc {
+            b.flag("-march=x86-64-v3").flag("-ffp-contract=off");
+        }
+    }
     b.files(&common).compile("larp_opus");
 }
 

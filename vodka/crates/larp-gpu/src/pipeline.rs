@@ -115,7 +115,8 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
-    container: Vec<u8>,
+    /// In memory, or in the mapped store ([`created::ContainerBytes`]).
+    container: created::ContainerBytes,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     /// Worker first-use bits (regular and quad, updated under QUEUE) and
@@ -216,19 +217,27 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 }
 
 /// Replay has already hashed the full container when indexing the file.
-fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
+fn shared_shader<B>(stage: &'static str, full: blake3::Hash, bytes: B) -> Arc<Shader>
+where
+    B: std::ops::Deref<Target = [u8]> + Into<created::ContainerBytes>,
+{
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
         // On a hit the guard drops before the unused replay bytes are freed.
         Entry::Occupied(entry) => Arc::clone(entry.get()),
         Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let cull = crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes);
+            let container: created::ContainerBytes = bytes.into();
+            // Mapped containers are the file's pages, not memory kept.
+            if matches!(container, created::ContainerBytes::Owned(_)) {
+                KEPT[1].fetch_add(container.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             let shader = Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
-                container: bytes.into_owned(),
+                cull,
+                container,
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 compile_started: CompileState {
@@ -740,7 +749,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
-        container: Vec::new(),
+        container: Vec::new().into(),
         builder_spilled: OnceLock::new(),
         translated,
         compile_started: Default::default(),
@@ -1755,7 +1764,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec().into(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

@@ -46,21 +46,81 @@ pub(super) struct Direct {
     marks: [AtomicU64; 2],
     /// Held while bytes are written in place (and by the check), so two
     /// closes write in turn. Taken with `OWNED_SENDS` held, in that order only.
-    lock: Mutex<()>,
+    lock: Mutex<Empty>,
+}
+
+const BLOCK: usize = 4096;
+
+/// Which blocks of a copy hold nothing but zeros, as far as is known: the
+/// title makes its objects for the most they may ever hold and fills their
+/// start, and each close states the whole (in the game's streets 15.8 MB a
+/// frame, 13.8 of them zeros after the last byte in use). A block that is
+/// empty and was written empty is not written again. A bit is set only by a
+/// write of zeros of ours, never read back from the card, and what stands in
+/// title memory is taken once, so a title thread writing beside it leaves
+/// the copy as one of the two.
+#[derive(Default)]
+pub(super) struct Empty(Vec<u64>);
+
+/// Bytes written, and passed over as empty on both sides, since the last line.
+static BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl Empty {
+    /// The copy was, or will be, written another way.
+    pub(super) fn forget(&mut self) {
+        self.0.clear();
+    }
+
+    /// Writes the bytes at `from` over the copy's at `into`. False if a page
+    /// of them could not be read: the copy is then to be written whole.
+    fn put(&mut self, from: *const u8, into: &mut [u8]) -> bool {
+        #[repr(align(64))]
+        struct Taken([u8; BLOCK]);
+        let mut taken = Taken([0; BLOCK]);
+        self.0.resize(into.len().div_ceil(BLOCK).div_ceil(64), 0);
+        let (mut wrote, mut passed) = (0, 0);
+        for (i, to) in into.chunks_mut(BLOCK).enumerate() {
+            let (word, bit) = (&mut self.0[i / 64], 1u64 << (i % 64));
+            // Written empty before and still so: looked at where it lies.
+            if *word & bit != 0 && crate::safecopy::all_zero_known(from.wrapping_add(i * BLOCK), to.len()) {
+                passed += to.len() as u64;
+                continue;
+            }
+            // (A read past a fault returns false, so any address will do.)
+            if !crate::safecopy::copy_known(from.wrapping_add(i * BLOCK), taken.0.as_mut_ptr(), to.len()) {
+                self.forget();
+                return false;
+            }
+            let now = &taken.0[..to.len()];
+            // (Lines of a fixed size, for vectors: most of a buffer is empty.)
+            let (lines, rest) = now.as_chunks::<64>();
+            let empty = lines.iter().all(|line| line.iter().fold(0, |all, b| all | b) == 0) && rest.iter().all(|&b| b == 0);
+            if empty && *word & bit != 0 {
+                passed += to.len() as u64;
+                continue;
+            }
+            to.copy_from_slice(now);
+            *word = if empty { *word | bit } else { *word & !bit };
+            wrote += to.len() as u64;
+        }
+        BLOCKS[0].fetch_add(wrote, Relaxed);
+        BLOCKS[1].fetch_add(passed, Relaxed);
+        true
+    }
 }
 
 impl Direct {
     pub(super) fn new(map: *mut u8) -> Direct {
-        Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)], lock: Mutex::new(()) }
+        Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)], lock: Mutex::new(Empty::default()) }
     }
 
     /// Called under OWNED_SENDS. A queued fallback must also take this
     /// lock before reading, so it cannot pass an unfinished first write.
-    pub(super) fn lock(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Empty> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn reserve(&self, finished: u64, cut: u64, post_cut: bool) -> Option<MutexGuard<'_, ()>> {
+    fn reserve(&self, finished: u64, cut: u64, post_cut: bool) -> Option<MutexGuard<'_, Empty>> {
         if post_cut
             || !crate::heapfeed::direct_may_write(self.marks[0].load(Relaxed), self.marks[1].load(Relaxed), finished, cut)
         {
@@ -99,7 +159,7 @@ pub(super) struct Write<'a> {
     object: &'a crate::bufobj::Object,
     direct: &'a Direct,
     why: crate::bufobj::Sent,
-    _writing: MutexGuard<'a, ()>,
+    writing: MutexGuard<'a, Empty>,
     epoch: u64,
 }
 
@@ -119,18 +179,26 @@ pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Wr
         return None;
     };
     let epoch = crate::heapfeed::direct_write_enter(1);
-    Some(Write { shadow, object, direct, why, _writing: writing, epoch })
+    Some(Write { shadow, object, direct, why, writing, epoch })
 }
 
 impl Write<'_> {
     /// No table or send lock is held over the title read.
-    pub(super) fn finish(self) {
+    pub(super) fn finish(mut self) {
         #[cfg(feature = "diagnostics")]
         check::written(self.shadow);
         // SAFETY: the copy is mapped whole and held alive by shadow.
         // The per-copy lock excludes any overlapping writes.
         let into = unsafe { std::slice::from_raw_parts_mut(self.direct.map as *mut u8, self.shadow.len as usize) };
-        super::write_object(self.object, self.why, into);
+        if cfg!(not(feature = "diagnostics"))
+            && crate::alternar::skips_empty()
+            && self.writing.put(self.object.start as *const u8, into)
+        {
+            crate::bufobj::sent(self.object, self.why, into);
+        } else {
+            self.writing.forget();
+            super::write_object(self.object, self.why, into);
+        }
         if matches!(self.why, crate::bufobj::Sent::Close) {
             COUNTS[0].fetch_add(1, Relaxed);
             COUNTS[1].fetch_add(self.shadow.len, Relaxed);
@@ -234,11 +302,63 @@ pub(crate) fn line(frames: f64) {
         c[3] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+    let [wrote, passed] = BLOCKS.each_ref().map(|b| b.swap(0, Relaxed) as f64 / 1e6 / frames);
+    if wrote + passed > 0.0 {
+        tracing::info!("objetos escritos por blocos, por quadro: {wrote:.2} MB copiados, {passed:.2} MB vazios nao copiados de novo");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_written_by_blocks_is_the_whole_copy() {
+        for len in [1, 63, BLOCK, BLOCK + 1, 70 * BLOCK + 777] {
+            let mut title = vec![0u8; len];
+            // (What the card's memory holds before its first write: anything.)
+            let mut card = vec![0xa5u8; len];
+            let mut empty = Empty::default();
+            let mut x = 0x9e37_79b9u32;
+            let mut next = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as usize };
+            for round in 0..400 {
+                for _ in 0..next() % 4 {
+                    let a = next() % len;
+                    let b = (a + next() % (3 * BLOCK)).min(len);
+                    let with = if next() % 2 == 0 { 0 } else { next() as u8 };
+                    title[a..b].fill(with);
+                }
+                if next() % 5 == 0 {
+                    // One lone byte, first or last of a block too.
+                    title[(next() % len) / BLOCK * BLOCK] = 1;
+                    title[len - 1] = next() as u8;
+                }
+                if round % 37 == 36 {
+                    // A queued upload in between, of other bytes.
+                    card.fill(0x5a);
+                    empty.forget();
+                }
+                assert!(empty.put(title.as_ptr(), &mut card));
+                assert!(title == card, "{len} bytes, round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_blocks_are_written_once() {
+        let title = vec![0u8; 8 * BLOCK];
+        let mut card = vec![1u8; 8 * BLOCK];
+        let mut empty = Empty::default();
+        assert!(empty.put(title.as_ptr(), &mut card));
+        assert!(card.iter().all(|&b| b == 0));
+        // Seen only here: a second write leaves the copy alone.
+        card[5 * BLOCK] = 7;
+        assert!(empty.put(title.as_ptr(), &mut card));
+        assert_eq!(card[5 * BLOCK], 7);
+        empty.forget();
+        assert!(empty.put(title.as_ptr(), &mut card));
+        assert_eq!(card[5 * BLOCK], 0);
+    }
 
     #[test]
     fn mapped_first_write_serializes_closes_and_marks_the_next_cut() {

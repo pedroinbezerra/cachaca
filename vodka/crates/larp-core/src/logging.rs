@@ -54,8 +54,7 @@ use std::time::{Duration, Instant};
 
 use tracing_subscriber::fmt::MakeWriter;
 
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -78,8 +77,9 @@ pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+        .and_then(|v| targets(&v))
+        .or_else(|| targets(DEFAULT))
+        .unwrap_or_default();
     let path = std::env::var_os("LARP_LOG_FILE");
     let writer = AsyncMakeWriter::new(path.as_deref().map(Path::new));
     let queue = writer.queue.clone();
@@ -88,6 +88,16 @@ pub fn init() {
     {
         let _ = ACTIVE_TX.set(queue);
     }
+}
+
+/// `level` and `target=level` directives, comma separated; `None` if one does
+/// not parse. Empty ones are skipped: alone they would read as `error`.
+fn targets(filter: &str) -> Option<Targets> {
+    let list: Vec<&str> = filter.split(',').filter(|d| !d.is_empty()).collect();
+    if list.is_empty() {
+        return Some(Targets::new());
+    }
+    list.join(",").parse().ok()
 }
 
 fn open_log(path: &Path) -> anyhow::Result<File> {
@@ -468,12 +478,12 @@ fn drain(
 }
 
 #[cfg(test)]
-fn subscriber(filter: EnvFilter, path: Option<&Path>) -> impl tracing::Subscriber + Send + Sync {
+fn subscriber(filter: Targets, path: Option<&Path>) -> impl tracing::Subscriber + Send + Sync {
     with_writer(filter, AsyncMakeWriter::new(path))
 }
 
 fn with_writer(
-    filter: EnvFilter,
+    filter: Targets,
     writer: AsyncMakeWriter,
 ) -> impl tracing::Subscriber + Send + Sync {
     tracing_subscriber::registry().with(CAP).with(filter).with(
@@ -494,7 +504,7 @@ mod tests {
         let dir = Scratch::new("log");
         let path = dir.0.join("last run.log");
         fs::write(&path, "previous run").unwrap();
-        let sub = subscriber(EnvFilter::new("warn"), Some(&path));
+        let sub = subscriber(targets("warn").unwrap(), Some(&path));
         tracing::subscriber::with_default(sub, || {
             tracing::info!("filtered out");
             tracing::warn!("current run");
@@ -512,7 +522,7 @@ mod tests {
         let path = dir.0.join("last-run.log");
         fs::write(&path, "keep").unwrap();
         for dest in [None, Some(Path::new("")), Some(dir.0.as_path())] {
-            let sub = subscriber(EnvFilter::new("info"), dest);
+            let sub = subscriber(targets("info").unwrap(), dest);
             tracing::subscriber::with_default(sub, || {
                 assert!(tracing::enabled!(tracing::Level::INFO))
             });
@@ -588,7 +598,7 @@ mod tests {
         let path = dir.0.join("log");
         let (writer, gate) = stalled(&path);
         let queue = writer.queue.clone().unwrap();
-        let sub = with_writer(EnvFilter::new("info"), writer);
+        let sub = with_writer(targets("info").unwrap(), writer);
         let (done, ready) = mpsc::channel();
         // A fallback that takes the real stderr lock cannot signal completion.
         let stderr = io::stderr().lock();

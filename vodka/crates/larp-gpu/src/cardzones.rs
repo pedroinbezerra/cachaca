@@ -105,7 +105,7 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
 #[inline(always)]
-pub(crate) fn times() -> bool {
+pub fn times() -> bool {
     static CARDZONES_STATE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
     match CARDZONES_STATE.load(Ordering::Relaxed) {

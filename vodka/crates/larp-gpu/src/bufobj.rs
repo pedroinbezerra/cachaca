@@ -516,7 +516,9 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
-    object.events.fetch_add(1, Relaxed);
+    if cfg!(feature = "diagnostics") {
+        object.events.fetch_add(1, Relaxed);
+    }
     add(LOCKS, 1);
 }
 
@@ -535,7 +537,9 @@ pub(crate) fn opened() -> u64 {
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
     let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
-    object.events.fetch_add(1, Relaxed);
+    if cfg!(feature = "diagnostics") {
+        object.events.fetch_add(1, Relaxed);
+    }
     if !seen {
         add(CLOSES_UNSEEN, 1);
     }
@@ -599,7 +603,9 @@ pub(crate) fn directory_declared() {
 /// An upload of `object` at a submission is an event of its bytes (the
 /// check's generation moves with it).
 pub(crate) fn lock_event(object: &Object) {
-    object.events.fetch_add(1, Relaxed);
+    if cfg!(feature = "diagnostics") {
+        object.events.fetch_add(1, Relaxed);
+    }
 }
 
 /// An object's bytes went up at the submission of a list that used it
@@ -673,7 +679,10 @@ static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 #[inline]
 fn add(what: usize, n: u64) {
-    EVER[what].fetch_add(n, Relaxed);
+    // Só os relatórios de diagnóstico e os testes leem.
+    if cfg!(any(test, feature = "diagnostics")) {
+        EVER[what].fetch_add(n, Relaxed);
+    }
 }
 
 // ----- The miss count -----

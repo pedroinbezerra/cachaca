@@ -32,7 +32,7 @@ anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = "0.3.23"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
@@ -44,8 +44,6 @@ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "d
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
-# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
-opus-pure = "0.2.4"
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }

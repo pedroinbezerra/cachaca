@@ -1354,6 +1354,8 @@ fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge
 // ---------------------------------------------------------------------------
 const SHARDS_MADE: usize = 8;
 
+/// (On cache lines of its own: each is another thread's.)
+#[repr(align(128))]
 struct Shard {
     staging: Staging,
     queued: Vec<Queued>,

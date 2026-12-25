@@ -2267,11 +2267,13 @@ impl HostTexture {
         }
     }
 
-    /// A barrier of the title's in a list now submitted leaves the
-    /// subresources `sub` (a barrier's range) in host layout `layout`.
-    pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
+    /// Barriers of the title's in a list now submitted leave, in order, the
+    /// subresources of each range in its host layout.
+    pub(crate) fn stated(&self, run: impl Iterator<Item = ([u32; 6], u32)>) {
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        layouts.state(self.shape, sub, layout);
+        for (sub, layout) in run {
+            layouts.state(self.shape, sub, layout);
+        }
     }
 
     /// The layout of flattened subresource `subresource` after the lists

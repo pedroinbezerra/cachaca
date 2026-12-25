@@ -1880,6 +1880,11 @@ struct Queue {
     /// Arenas made and not cut from yet, for the next that is short of room
     /// (`LARP_UPLOAD_ARENA_SHARED`, [`upload_then`]).
     spares: Vec<Arena>,
+    /// When a spare was last kept or cut from ([`crate::host::now_ms`]).
+    spared_ms: u64,
+    /// A spare was trimmed ([`trim_spares`]): one is enough until the next is
+    /// kept or cut from.
+    lean: bool,
     /// A thread (or the arena thread, [`make_ahead`]) is making an arena:
     /// a cut short of room waits for it rather than making one of its own.
     making: bool,
@@ -1967,6 +1972,28 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 /// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
 /// heap of upload memory.
 const SPARES: usize = 2;
+/// How long no spare has to be kept or cut from before all but one are let go.
+const SPARE_ARENA_IDLE_MS: u64 = 10_000;
+
+/// Whether one of `spares` spare arenas goes, `idle` ms after the last was
+/// kept or cut from.
+fn trims_spare(spares: usize, idle: u64) -> bool {
+    spares > 1 && idle >= SPARE_ARENA_IDLE_MS
+}
+
+/// Once a second ([`crate::heaps::second`]): a spare arena past the first is
+/// let go once streaming has left them alone.
+pub(crate) fn trim_spares(now: u64) {
+    let gone = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|q| {
+        if !trims_spare(q.spares.len(), now.saturating_sub(q.spared_ms)) {
+            return None;
+        }
+        q.lean = true;
+        q.spares.pop()
+    });
+    // (The release enters the driver: after the lock.)
+    drop(gone);
+}
 /// How long a cut short of room waits for another thread's arena before it
 /// makes one itself (a creation that never ends must not stop the uploads).
 const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2006,6 +2033,7 @@ fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
 impl Queue {
     fn make_ahead(&mut self) -> bool {
         let go = crate::perf_flags::upload_arena_ahead()
+            && !(self.lean && !self.spares.is_empty())
             && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
         if go {
             self.making = true;
@@ -2017,6 +2045,7 @@ impl Queue {
     /// [`SPARES`] is handed back, to be let go after the lock.
     fn keep_spare(&mut self, arena: Arena) -> Option<Arena> {
         if self.spares.len() < SPARES {
+            (self.spared_ms, self.lean) = (crate::host::now_ms(), false);
             self.spares.push(arena);
             None
         } else {
@@ -2064,6 +2093,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             ) {
                 Short::Spare => {
                     let spare = q.spares.pop().expect("a spare arena");
+                    (q.spared_ms, q.lean) = (crate::host::now_ms(), false);
                     gone.extend(q.arena.replace(spare));
                 }
                 Short::Wait => {
@@ -2613,12 +2643,16 @@ pub(crate) fn placed(view: &View) {
             None => (NEW, None),
         };
         // Other entries this event's range meets, with their events.
+        #[cfg(not(feature = "diagnostics"))]
+        let others = ();
+        #[cfg(feature = "diagnostics")]
         let others: Vec<(u64, u64)> = r
             .meeting(address, address + shape.len.max(1))
             .into_iter()
             .filter(|&a| a != address)
             .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
             .collect();
+        #[cfg(feature = "diagnostics")]
         if !others.is_empty() {
             add(OVERLAPS, 1);
         }
@@ -2739,7 +2773,8 @@ pub(crate) fn take_test_mirror(handle: u64) -> bool {
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
 pub(crate) fn left(view: &View) {
-    if let View::Placed(false, resource, desc) = view
+    if cfg!(feature = "diagnostics")
+        && let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
     {
         match crate::resource::object_at(address(desc)) {
@@ -4097,7 +4132,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
-        if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
+        if cfg!(feature = "diagnostics") && r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
             add(OVERLAP_LEFT, 1);
         }
         let unbind = r.release_slots(start, end);
@@ -8085,7 +8120,7 @@ mod filled_tests {
 
 #[cfg(test)]
 mod arena_tests {
-    use super::{ARENA, SPARES, Short, ahead, short};
+    use super::{ARENA, SPARE_ARENA_IDLE_MS, SPARES, Short, ahead, short, trims_spare};
 
     #[test]
     fn dedicated_uploads_bypass_an_in_progress_arena() {
@@ -8107,6 +8142,14 @@ mod arena_tests {
         // Nobody making, or waited out: make it.
         assert_eq!(short(0, false, false), Short::Make);
         assert_eq!(short(0, true, true), Short::Make);
+    }
+
+    #[test]
+    fn only_spares_past_the_first_are_trimmed_and_only_when_idle() {
+        assert!(trims_spare(2, SPARE_ARENA_IDLE_MS));
+        assert!(!trims_spare(2, SPARE_ARENA_IDLE_MS - 1));
+        assert!(!trims_spare(1, u64::MAX));
+        assert!(!trims_spare(0, u64::MAX));
     }
 
     #[test]

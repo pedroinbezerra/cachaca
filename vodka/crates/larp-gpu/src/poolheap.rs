@@ -575,6 +575,11 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
     true
 }
 
+/// Whether mappings wait for [`send`].
+pub(crate) fn due() -> bool {
+    MAPPINGS_DUE.load(Acquire)
+}
+
 /// The mappings made since the last submission ([`map`]), on the graphics
 /// queue ahead of this one's lists (`Host::submit`, as `crate::sparse`'s):
 /// new mappings, which nothing sent before reaches.

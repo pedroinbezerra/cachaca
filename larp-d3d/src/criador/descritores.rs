@@ -116,6 +116,7 @@ fn monta(tipo: vk::DescriptorType, dado: vk::DescriptorDataEXT) -> Posicao {
 }
 fn poe(em: H, tipo: vk::DescriptorType, dado: vk::DescriptorDataEXT) {
     let n = placa().base.passo[usize::from(tipo == vk::DescriptorType::SAMPLER)] as usize;
+    // O que o descritor não ocupa da posição tem de ir zerado: quem a lê como outro tipo acharia lixo e travaria a placa.
     let p = monta(tipo, dado);
     // SAFETY: `em` é uma posição de um heap nosso, com `n` bytes.
     unsafe { std::ptr::copy_nonoverlapping(p.0.as_ptr(), em.ptr as *mut u8, n) };

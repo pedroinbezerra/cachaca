@@ -808,17 +808,16 @@ fn pager_windows() -> larp_hle::streamed::Windows {
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
 /// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (usize, usize)> {
     // SAFETY: by the contract, the header and the chunks it counts.
-    unsafe {
-        let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
-    }
+    let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
+    (virtuals..virtuals + physicals).map(move |i| {
+        // SAFETY: as above.
+        unsafe {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
+        }
+    })
 }
 
 /// In place of `xmem_pager_writeback_ranges_if_unaliased_q(map)`, with the
@@ -830,7 +829,7 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
+    let chunks: Vec<_> = unsafe { physical_chunks(map) }.collect();
     larp_hle::streamed::placed(pager_windows(), &chunks);
 }
 

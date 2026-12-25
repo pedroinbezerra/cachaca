@@ -8,9 +8,10 @@ use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12CreateDevice, D3D12SerializeVersionedRootSignature, ID3D12Device,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
-use windows::core::{GUID, HRESULT, Result};
+use windows::core::{GUID, HRESULT, Interface, Result};
 
 pub(crate) fn vulkan() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -53,6 +54,49 @@ pub(crate) unsafe fn serialize(
 pub(crate) unsafe fn deserialize(blob: *const u8, size: usize, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     // SAFETY: the caller's.
     unsafe { larp_d3d::criador::desserializa(blob.cast(), size, iid, out) }.into()
+}
+
+/// Records `regions` into `list`, a command a pair of buffers: ours alone
+/// ([`vulkan`]).
+///
+/// # Safety
+/// The list is open and the buffers live until it has run. No region writes
+/// bytes another reads or writes.
+pub(crate) unsafe fn copy_regions(list: &ID3D12GraphicsCommandList, regions: &mut [crate::vk::Region]) {
+    regions.sort_by_key(|&(to, from, _)| (to, from));
+    let mut places = Vec::with_capacity(regions.len());
+    for run in regions.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        places.clear();
+        // (Vulkan takes no region of nothing.)
+        places.extend(run.iter().map(|r| r.2).filter(|r| r.size != 0));
+        let (to, from) = (run[0].0 as *mut c_void, run[0].1 as *mut c_void);
+        // SAFETY: the caller's: both are live resources.
+        let (to, from) = unsafe { (ID3D12Resource::from_raw_borrowed(&to), ID3D12Resource::from_raw_borrowed(&from)) };
+        if let (Some(to), Some(from)) = (to, from) {
+            larp_d3d::lista::copia_regioes(list, to, from, &places).expect("a list of our own");
+        }
+    }
+}
+
+/// Whether a texture's subresources go up in one command ([`copy_places`]):
+/// off unless `VODKA_TEXTURA_JUNTA=1`.
+pub(crate) fn joins_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| vulkan() && std::env::var("VODKA_TEXTURA_JUNTA").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Copies `places` of `buffer` into those subresources of `texture` in one
+/// command. `false`, with nothing recorded, for what goes one by one.
+///
+/// # Safety
+/// The list is open, and the resources live until it has run.
+pub(crate) unsafe fn copy_places(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    buffer: &ID3D12Resource,
+    places: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> bool {
+    larp_d3d::lista::sobe_textura(list, texture, buffer, places).unwrap_or(false)
 }
 
 #[cfg(test)]

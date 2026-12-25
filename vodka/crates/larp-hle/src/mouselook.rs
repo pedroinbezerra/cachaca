@@ -237,7 +237,12 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 invert_y,
                 "mouse aiming: 1:1 through the title's look (released on its menus and the weapon wheel)"
             );
-            start_raw_input_thread();
+            // Só depois da abertura: ao mesmo tempo que a janela e o controle nascem, o win32u do Proton às vezes
+            // trava as três partes para sempre, e o jogo se fecha. Até lá a janela do jogo cuida do mouse.
+            let _ = std::thread::Builder::new().name("vodka-raw-mouse-espera".into()).spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                start_raw_input_thread();
+            });
             // SAFETY: as this function.
             if menus {
                 unsafe { install_menus(base) };

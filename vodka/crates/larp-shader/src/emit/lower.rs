@@ -1341,6 +1341,8 @@ fn plan_latches(
 
 struct Lower<'a> {
     s: Shader,
+    /// [`plain_ints_enabled`], read once for the program being lowered.
+    plain_ints: bool,
     x: &'a Parts<'a>,
     shared: &'a Shared,
     bad: &'a HashMap<Value, Why>,
@@ -4145,6 +4147,7 @@ impl<'a> Lower<'a> {
         });
         Lower {
             s,
+            plain_ints: plain_ints_enabled(),
             x,
             shared,
             bad,
@@ -6642,7 +6645,7 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
-        if let Some(w) = self.s.m.int_value(width).filter(|_| !plain_ints_enabled()) {
+        if let Some(w) = self.s.m.int_value(width).filter(|_| !self.plain_ints) {
             let w = w as u32;
             if w == 0 {
                 return self.s.m.i32(0);
@@ -6931,7 +6934,7 @@ impl<'a> Lower<'a> {
     /// The high dword of a 32 * 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
-        if plain_ints_enabled() {
+        if self.plain_ints {
             let i64t = self.s.m.int(64);
             let ext = if signed { Cast::SExt } else { Cast::ZExt };
             let a = self.s.m.cast(c, ext, a, i64t);
@@ -15563,7 +15566,7 @@ impl<'a> Lower<'a> {
                 let (off, width) = (k(self, 0), k(self, 24));
                 let a = self.bfe(a, off, width, signed);
                 let b = self.bfe(b, off, width, signed);
-                if plain_ints_enabled() {
+                if self.plain_ints {
                     let m = self.s.m.bin(c, Bin::Mul, a, b);
                     self.s.m.bin(c, Bin::Add, m, d)
                 } else {

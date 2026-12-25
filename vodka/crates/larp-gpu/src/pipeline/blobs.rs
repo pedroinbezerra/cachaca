@@ -340,6 +340,26 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+/// An entry's blob, read straight into its own memory; `None` if damaged.
+fn read_payload(path: &Path) -> std::io::Result<Option<Arc<[u8]>>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut head = [0u8; HEADER];
+    if len <= HEADER as u64 {
+        return Ok(None);
+    }
+    file.read_exact(&mut head)?;
+    let len = len - HEADER as u64;
+    if &head[..8] != TAG || head[8..16] != len.to_le_bytes() {
+        return Ok(None);
+    }
+    let mut payload: Arc<[u8]> = std::iter::repeat_n(0, len as usize).collect();
+    file.read_exact(Arc::get_mut(&mut payload).expect("just made"))?;
+    Ok((head[16..] == blake3::hash(&payload).as_bytes()[..16]).then_some(payload))
+}
+
+#[cfg(test)]
 fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() <= HEADER || &bytes[..8] != TAG {
         return None;
@@ -568,12 +588,10 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
+    let found = match read_payload(&path_of(dir, name)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
+        Err(_) | Ok(None) => Found::Damaged,
+        Ok(Some(payload)) => Found::Blob(payload, BlobSource::Disk),
     };
     COUNTS.read.add(began.elapsed());
     found

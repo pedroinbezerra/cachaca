@@ -130,7 +130,11 @@ pub fn ordem(dxgi: u32, f: F) -> [ash::vk::ComponentSwizzle; 4] {
 /// Os formatos em que uma imagem `dxgi` pode ser vista: com a lista, AMD e Intel
 /// mantêm a compressão da imagem. Uma sem tipo aceita a família inteira; uma com
 /// tipo, ela mesma e o par sRGB.
-pub fn vistas(dxgi: u32) -> Vec<F> {
+pub fn vistas(dxgi: u32) -> &'static [F] {
+    static TODAS: std::sync::LazyLock<Vec<Vec<F>>> = std::sync::LazyLock::new(|| (0..=115).map(monta_vistas).collect());
+    TODAS.get(dxgi as usize).map_or(&[], |v| v)
+}
+fn monta_vistas(dxgi: u32) -> Vec<F> {
     const FAMILIAS: [(u32, u32); 20] = [(1, 4), (5, 8), (9, 14), (15, 18), (23, 25), (27, 32), (33, 38), (39, 43), (48, 52), (53, 59), (60, 65), (70, 72), (73, 75), (76, 78), (79, 81), (82, 84), (87, 93), (94, 96), (97, 99), (26, 26)];
     // 42 e 67: a placa não escreve em 67, e o jogo escreve pelos inteiros.
     const PARES: [(u32, u32); 8] = [(42, 67), (28, 29), (71, 72), (74, 75), (77, 78), (87, 91), (88, 93), (98, 99)];

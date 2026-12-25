@@ -57,6 +57,17 @@ pub fn prontas(l: &ID3D12CommandList) -> Option<(Option<vk::CommandBuffer>, vk::
     (!e.aberta && !e.ruim && e.l.c != vk::CommandBuffer::null()).then_some((e.zera, e.l.c))
 }
 
+/// Ver `copias::regioes`.
+pub fn copia_regioes(l: &ID3D12GraphicsCommandList, para: &ID3D12Resource, de: &ID3D12Resource, r: &[vk::BufferCopy]) -> Result<()> {
+    copias::regioes(l.cast_object_ref::<Comandos>()?.l(), criador::recurso(para), criador::recurso(de), r);
+    Ok(())
+}
+
+/// Ver `copias::sobe`.
+pub fn sobe_textura(l: &ID3D12GraphicsCommandList, para: &ID3D12Resource, de: &ID3D12Resource, lugares: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]) -> Result<bool> {
+    Ok(copias::sobe(l.cast_object_ref::<Comandos>()?.l(), criador::recurso(para), criador::recurso(de), lugares))
+}
+
 impl Comandos {
     /// Uma lista é de uma thread por vez, como no original.
     #[allow(clippy::mut_from_ref)]
@@ -366,14 +377,10 @@ impl ID3D12GraphicsCommandList_Impl for Comandos_Impl {
     fn OMSetBlendFactor(&self, p: *const f32) {
         // SAFETY: quatro valores do jogo; nulo quer dizer um.
         let v = unsafe { p.cast::<[f32; 4]>().as_ref() }.copied().unwrap_or([1.; 4]);
-        let (d, c) = self.l().solta();
-        // SAFETY: a lista está aberta.
-        unsafe { d.cmd_set_blend_constants(c, &v) };
+        self.l().mistura(v);
     }
     fn OMSetStencilRef(&self, v: u32) {
-        let (d, c) = self.l().solta();
-        // SAFETY: a lista está aberta.
-        unsafe { d.cmd_set_stencil_reference(c, vk::StencilFaceFlags::FRONT_AND_BACK, v) };
+        self.l().estencil(v);
     }
     fn SetPipelineState(&self, p: Ref<ID3D12PipelineState>) {
         let Some(p) = p.as_ref().map(criador::pipeline) else { return };
@@ -407,12 +414,12 @@ impl ID3D12GraphicsCommandList_Impl for Comandos_Impl {
     }
     fn SetComputeRootSignature(&self, a: Ref<ID3D12RootSignature>) {
         if let Some(a) = a.as_ref().map(criador::assinatura) {
-            self.l().raiz(true, &a.raiz, a.layout);
+            self.l().raiz(true, a.raiz, a.layout);
         }
     }
     fn SetGraphicsRootSignature(&self, a: Ref<ID3D12RootSignature>) {
         if let Some(a) = a.as_ref().map(criador::assinatura) {
-            self.l().raiz(false, &a.raiz, a.layout);
+            self.l().raiz(false, a.raiz, a.layout);
         }
     }
     fn SetComputeRootDescriptorTable(&self, i: u32, h: &D3D12_GPU_DESCRIPTOR_HANDLE) {
@@ -470,16 +477,18 @@ impl ID3D12GraphicsCommandList_Impl for Comandos_Impl {
     fn IASetVertexBuffers(&self, de: u32, n: u32, p: *const D3D12_VERTEX_BUFFER_VIEW) {
         let e = self.e();
         let (de, n) = (de.min(32) as usize, n.min(32 - de.min(32)) as usize);
-        let mut v = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+        static NENHUMA: [D3D12_VERTEX_BUFFER_VIEW; 32] = [D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0, SizeInBytes: 0, StrideInBytes: 0 }; 32];
         // SAFETY: `n` vistas do jogo; nulo tira todas.
-        let q = unsafe { vista(p, n as u32) };
-        v[..q.len()].copy_from_slice(q);
-        if n == 0 || e.vertices[de..de + n] == v[..n] {
+        let v = match unsafe { vista(p, n as u32) } {
+            [] => &NENHUMA[..n],
+            q => q,
+        };
+        if n == 0 || e.vertices[de..de + n] == *v {
             return;
         }
-        e.vertices[de..de + n].copy_from_slice(&v[..n]);
+        e.vertices[de..de + n].copy_from_slice(v);
         let (mut b, mut em, mut tam, mut passo) = ([vk::Buffer::null(); 32], [0; 32], [0; 32], [0; 32]);
-        for (i, v) in v[..n].iter().enumerate().filter(|x| x.1.BufferLocation != 0 && x.1.SizeInBytes != 0) {
+        for (i, v) in v.iter().enumerate().filter(|x| x.1.BufferLocation != 0 && x.1.SizeInBytes != 0) {
             if let Some(a) = criador::buffer_em(v.BufferLocation) {
                 (b[i], em[i], tam[i], passo[i]) = (a.0, a.1, v.SizeInBytes.into(), v.StrideInBytes.into());
             }
@@ -650,9 +659,7 @@ impl ID3D12GraphicsCommandList1_Impl for Comandos_Impl {
         self.CopyBufferRegion(p, em, d, ini, 8);
     }
     fn OMSetDepthBounds(&self, min: f32, max: f32) {
-        let (d, c) = self.l().solta();
-        // SAFETY: a lista está aberta.
-        unsafe { d.cmd_set_depth_bounds(c, min.clamp(0., 1.), max.clamp(0., 1.)) };
+        self.l().limites(min.clamp(0., 1.), max.clamp(0., 1.));
     }
     fn SetSamplePositions(&self, n: u32, _p: u32, _v: *const D3D12_SAMPLE_POSITION) {
         if n != 0 {

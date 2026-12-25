@@ -24,6 +24,7 @@ pub use vendor::under_wine;
 mod aftermath;
 mod allocators;
 mod alternar;
+mod dentro;
 mod askwhy;
 mod texheap;
 mod barriers;

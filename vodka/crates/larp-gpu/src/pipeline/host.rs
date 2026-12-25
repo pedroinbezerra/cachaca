@@ -946,6 +946,30 @@ pub(crate) struct HostPipeline {
     built: BuiltPipeline,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
+    /// What a bind asks of the stages together, and of each in order
+    /// (`BINDS_*`).
+    pub(crate) binds: u8,
+    pub(crate) stage_binds: smallvec::SmallVec<[u8; 2]>,
+}
+
+/// The stage reads its view tables through lists ([`Plan::lists`]).
+pub(crate) const BINDS_LISTS: u8 = 1;
+/// It has promoted root SRVs.
+pub(crate) const BINDS_SRVS: u8 = 2;
+/// It has promoted table SRVs or UAVs, single or bundled.
+pub(crate) const BINDS_VIEWS: u8 = 4;
+/// It has promoted CBVs.
+pub(crate) const BINDS_CBVS: u8 = 8;
+
+fn binds_of(s: &Stage) -> u8 {
+    let views = !s.promoted_table_srvs.is_empty()
+        || s.promoted_bundle.is_some()
+        || !s.promoted_table_uavs.is_empty()
+        || s.promoted_uav_bundle.is_some();
+    u8::from(s.plan.lists) * BINDS_LISTS
+        | u8::from(!s.promoted_srvs.is_empty()) * BINDS_SRVS
+        | u8::from(views) * BINDS_VIEWS
+        | u8::from(!s.promoted_cbvs.is_empty()) * BINDS_CBVS
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1135,7 +1159,9 @@ impl HostPipeline {
             });
         }
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
-        Some(HostPipeline { built, static_data_params, rtas_params })
+        let stage_binds: smallvec::SmallVec<[u8; 2]> = built.stages.iter().map(binds_of).collect();
+        let binds = stage_binds.iter().fold(0, |all, &of| all | of);
+        Some(HostPipeline { built, static_data_params, rtas_params, binds, stage_binds })
     }
 }
 
@@ -2535,7 +2561,7 @@ mod tests {
             stage,
             hash: hash.to_owned(),
             cull: false,
-            container: Vec::new(),
+            container: Vec::new().into(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),
             translated: OnceLock::new(),

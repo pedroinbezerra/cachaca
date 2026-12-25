@@ -7,8 +7,7 @@ fn main() {}
 fn main() {
     use ash::vk::{self, AccessFlags2 as A, BufferUsageFlags as U, MemoryPropertyFlags as M, PipelineStageFlags2 as S};
     use larp_vk::{Base, esparsa::PEDACO, fila::*, lista::*, memoria::*, raios::*, raiz::*, shader::converte};
-    use std::sync::Arc;
-    unsafe {
+        unsafe {
         let b = Base::nova(1024, 64).unwrap();
         let mem = Memoria::nova(b.dev.clone(), b.mem, 1 << 30);
         let ram = M::HOST_VISIBLE | M::HOST_COHERENT;
@@ -43,7 +42,7 @@ fn main() {
         poe(end_baixo);
         // A segunda instância usa a estrutura feita no mesmo comando.
         d.dados.add(512 + 64 + 56).cast::<u64>().write(end_par);
-        let r = Arc::new(Raiz::nova(vec![(TODOS, Param::Endereco { classe: 't', reg: 0, espaco: 0 }), (TODOS, Param::Endereco { classe: 'u', reg: 0, espaco: 0 })], vec![]).unwrap());
+        let r = solta(Raiz::nova(vec![(TODOS, Param::Endereco { classe: 't', reg: 0, espaco: 0 }), (TODOS, Param::Endereco { classe: 'u', reg: 0, espaco: 0 })], vec![]).unwrap());
         let lay = r.layout(&b).unwrap();
         let cs = b.compute(larp_vk::binario::Origem::Compila, &converte(include_bytes!("raios.dxil"), &r, &[]).expect("conversão"), lay).unwrap();
         let q = b.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(2), None).unwrap();
@@ -52,7 +51,7 @@ fn main() {
         let tudo = (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
         let lanca = |l: &mut Lista, para: u64| {
             l.barreira(tudo, tudo);
-            l.raiz(true, &r, lay);
+            l.raiz(true, r, lay);
             l.pipeline(true, cs);
             l.endereco(true, 0, end_topo);
             l.endereco(true, 1, end_es + em + para);
@@ -97,4 +96,9 @@ fn main() {
         mem.solta(p);
         std::process::exit(i32::from(erros != [0, 0] || junto != n[0] || n[0] == 0 || n[0] > tb.estrutura));
     }
+}
+
+/// A assinatura vive até o fim, como no jogo.
+fn solta<T>(x: T) -> &'static T {
+    Box::leak(Box::new(x))
 }

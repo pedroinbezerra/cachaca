@@ -1059,8 +1059,6 @@ impl Hasher for KeyHasher {
 /// A kept view: a record's staged view, the one all threads name.
 #[repr(C, align(64))]
 pub(crate) struct Kept {
-    /// First, in a cache line of its own: all a use of most views reads.
-    brief: Brief,
     staged: Staged,
     view: View,
     /// The record's words (generation above, `i` below).
@@ -1098,100 +1096,14 @@ pub(crate) struct Kept {
     used: AtomicU64,
 }
 
-/// What a list's use of a kept view needs (`crate::draw`'s `readable`), put
-/// together at its making from fields that never change after: a use reads
-/// this one cache line in place of the view, its answers and the copy they
-/// name, which lie in several each.
-pub(crate) enum Brief {
-    /// Not one of those below: the use reads the view.
-    Whole,
-    /// A buffer view whose copy's card buffer is the layer's
-    /// (`Shadow::only_held`) and is no window.
-    Held { copy: Beside<crate::shadow::Shadow>, address: u64, len: u64, object: bool, stays: bool },
-    /// A shader view of a texture with a host copy, neither cast nor an
-    /// alias. `lasts`: a use stands until a texture of the list is written.
-    Texture { copy: Beside<crate::resource::HostTexture>, resource: usize, lasts: bool },
-}
-const _: () = assert!(std::mem::size_of::<Brief>() <= 64);
-
-/// An [`Arc`] another field of the same [`Kept`] holds, with no count of its
-/// own: as many hold the copy as without it (`crate::shadow::let_go_idle`
-/// asks).
-pub(crate) struct Beside<T>(std::mem::ManuallyDrop<Arc<T>>);
-
-impl<T> Beside<T> {
-    /// # Safety
-    /// `held` must stay held, unchanged, for as long as the result is used.
-    unsafe fn of(held: &Arc<T>) -> Self {
-        // SAFETY: the same allocation, never dropped from here; the caller
-        // keeps it alive.
-        Beside(std::mem::ManuallyDrop::new(unsafe { std::ptr::read(held) }))
-    }
-}
-
-impl<T> std::ops::Deref for Beside<T> {
-    type Target = Arc<T>;
-    #[inline]
-    fn deref(&self) -> &Arc<T> {
-        &self.0
-    }
-}
-
-impl Brief {
-    /// # Safety
-    /// `resolved` and `texture` must be put, unchanged, in the [`Kept`] the
-    /// result is put in.
-    unsafe fn of(view: &View, resolved: Option<&Resolved>, texture: Option<&super::host::TextureUse>) -> Self {
-        if let Some((copy, address, len)) = resolved {
-            // A view of a buffer object has no host texture; asked as a use
-            // asks it.
-            let plain = match view {
-                View::Shader(..) => {
-                    let side = super::host::TextureSide::of(view, false);
-                    side.copy.is_none() && side.alias.is_none()
-                }
-                View::Constant(..) | View::Placed(..) => true,
-                _ => false,
-            };
-            if plain && texture.is_none() && copy.only_held() && !copy.is_window() {
-                return Brief::Held {
-                    // SAFETY: the caller's.
-                    copy: unsafe { Beside::of(copy) },
-                    address: *address,
-                    len: *len,
-                    object: copy.uploaded(),
-                    stays: copy.writes_stay(),
-                };
-            }
-            return Brief::Whole;
-        }
-        let Some(texture) = texture else { return Brief::Whole };
-        const DEPTH_STENCIL: u32 = 0x2;
-        match (texture.placed.as_ref().unwrap_or(view), &texture.side.copy) {
-            (View::Shader(resource, _), Some(copy)) if !texture.side.cast && texture.side.alias.is_none() => {
-                Brief::Texture {
-                    // SAFETY: the caller's.
-                    copy: unsafe { Beside::of(copy) },
-                    resource: *resource,
-                    lasts: texture.placed.is_none() && copy.flags() & DEPTH_STENCIL == 0,
-                }
-            }
-            _ => Brief::Whole,
-        }
-    }
-}
-
-/// A kept view with its brief, taken as a list takes one.
+/// A kept view, taken as a list takes one.
 #[cfg(test)]
 pub(crate) fn taken_for_test(
     view: View,
     resolved: Option<Resolved>,
     texture: Option<super::host::TextureUse>,
 ) -> (Arc<Kept>, Taken) {
-    // SAFETY: both go into the same `Kept`.
-    let brief = unsafe { Brief::of(&view, resolved.as_ref(), texture.as_ref()) };
     let kept = Arc::new(Kept {
-        brief,
         staged: Staged {
             slot: 0,
             index: 0,
@@ -1258,25 +1170,6 @@ struct Entry {
 }
 const _: () = assert!(std::mem::size_of::<Entry>() == 64);
 const HAS_WHY: u32 = 1 << 16;
-/// The view is one of nothing ([`of_nothing`]).
-const NOTHING: u32 = 1 << 17;
-
-#[inline]
-pub(crate) fn quick_meta_enabled() -> bool {
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = crate::draw::opt_flag("LARP_STAGE_QUICK_META");
-        STATE.store(if on { 2 } else { 1 }, Relaxed);
-        on
-    }
-    match STATE.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init(),
-    }
-}
 
 impl Entry {
     // Only the kept lock holder can replace a payload. Independent invalidators
@@ -1297,11 +1190,7 @@ impl Entry {
 
     fn detach(&self) {
         // The key was revoked before taking the payload away.
-        if quick_meta_enabled() {
-            self.publish(std::ptr::null_mut(), 0, 0, 0);
-        } else {
-            self.view.store(std::ptr::null_mut(), Release);
-        }
+        self.publish(std::ptr::null_mut(), 0, 0, 0);
     }
 
     // An acquire of the even version bounds all loads below from the past.
@@ -1795,14 +1684,10 @@ fn slot_meta(index: u32) -> (u8, u8) {
     heap().and_then(|h| h.shifts.as_deref()).map_or((0, 0), |s| s.slot_meta(index))
 }
 
-/// On a miss use the normal take path. With the optimization disabled the
-/// caller can continue using quick and the host's slot tables.
+/// On a miss use the normal take path.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn quick_meta(r: &Record) -> Option<QuickMeta> {
-    if !quick_meta_enabled() {
-        return None;
-    }
     let (e, generation, words) = match r.generation >> KIND_SHIFT {
         0 => (entry_made(r.i)?, r.generation, None),
         PLACED | MIP if r.carried[3] == ENTRY => {
@@ -1995,15 +1880,6 @@ impl Taken {
         }
     }
 
-    /// What a use of it needs, if it is one of [`Brief`]'s.
-    #[inline]
-    pub(crate) fn brief(&self) -> &Brief {
-        match &self.shows {
-            Shows::Kept(k) => &live_ref(*k).brief,
-            Shows::Framed(_) => &Brief::Whole,
-        }
-    }
-
     pub(crate) fn view(&self) -> &View {
         match &self.shows {
             Shows::Kept(k) => &live_ref(*k).view,
@@ -2087,9 +1963,6 @@ pub(crate) struct FastStaged {
     pub(crate) shape: u8,
     pub(crate) shift: u8,
     pub(crate) has_why: bool,
-    /// Known from the entry to be a view of nothing ([`of_nothing`]); false
-    /// says nothing.
-    pub(crate) nothing: bool,
 }
 
 /// Outcome of [`probe_or_take`].
@@ -2100,7 +1973,7 @@ pub(crate) enum ProbeOrTake<R> {
     /// Fast table/carried hit requiring first-sight or readiness work, carrying
     /// the exact metadata already read from the single snapshot.
     Fast(FastStaged),
-    /// Cold fallback (`quick_meta` disabled, entry not staged yet, or non-table view).
+    /// Cold fallback (entry not staged yet, or non-table view).
     Slow(Got),
 }
 
@@ -2132,46 +2005,6 @@ fn entry_of(r: &Record) -> Option<&'static Entry> {
     }
 }
 
-#[inline(always)]
-fn ask<T>(at: *const T) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: a prefetch reads nothing the program sees and never faults,
-    // whatever the address.
-    unsafe {
-        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        _mm_prefetch::<_MM_HINT_T0>(at.cast());
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = at;
-}
-
-/// Asks the memory for the entry of a record a walk comes to soon.
-#[inline(always)]
-pub(crate) fn ask_entry(r: &Record) {
-    if let Some(e) = entry_of(r) {
-        ask(std::ptr::from_ref(e));
-    }
-}
-
-/// Asks the memory for the kept view of a record a walk comes to next, whose
-/// entry [`ask_entry`] asked for: what `readable` reads of it. The view may
-/// be gone by now: its place is only an address here.
-#[inline(always)]
-pub(crate) fn ask_kept(r: &Record) {
-    if let Some(e) = entry_of(r) {
-        let kept = e.view.load(Relaxed).cast_const().cast::<u8>();
-        if !kept.is_null() {
-            if crate::alternar::compact() {
-                ask(kept.wrapping_add(std::mem::offset_of!(Kept, brief)));
-                return;
-            }
-            ask(kept.wrapping_add(std::mem::offset_of!(Kept, view)));
-            ask(kept.wrapping_add(std::mem::offset_of!(Kept, resolved)));
-            ask(kept.wrapping_add(std::mem::offset_of!(Kept, texture)));
-        }
-    }
-}
-
 /// Single-snapshot fused probe and take for staged view records.
 /// Performs at most one `Table::made` + `Entry::snapshot` (or one `carried`
 /// check for per-frame buffer records): if `try_quick` accepts the `QuickMeta`
@@ -2186,9 +2019,6 @@ pub(crate) fn probe_or_take<R>(
     try_quick: impl FnOnce(QuickMeta) -> Option<R>,
 ) -> ProbeOrTake<R> {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
-    if !quick_meta_enabled() {
-        return ProbeOrTake::Slow(take(r, live));
-    }
     match r.generation >> KIND_SHIFT {
         0 => {
             if let Some(e) = entry_made(r.i)
@@ -2213,7 +2043,6 @@ pub(crate) fn probe_or_take<R>(
                     shape,
                     shift,
                     has_why,
-                    nothing: meta & NOTHING != 0,
                 });
             }
             ProbeOrTake::Slow(take_kept_slow(r.i, r.generation))
@@ -2244,7 +2073,6 @@ pub(crate) fn probe_or_take<R>(
                     shape,
                     shift,
                     has_why,
-                    nothing: meta & NOTHING != 0,
                 });
             }
             ProbeOrTake::Slow(take_entry_resolved_slow(r, resolved))
@@ -2270,7 +2098,6 @@ pub(crate) fn probe_or_take<R>(
                         shape,
                         shift,
                         has_why,
-                        nothing: false,
                     });
                 }
             }
@@ -2375,22 +2202,13 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
         }
 }
 
-/// The kept view entry `e` answers with, as
-/// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
-/// with no lock. For a live list's look ([`take`], [`find`]): a view whose
+/// The kept view entry `e` answers with, read from its snapshot with no
+/// lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
 #[inline]
 fn kept_answering(e: &Entry, generation: u32, words: Option<u64>) -> Option<*const Kept> {
-    if quick_meta_enabled() {
-        let (_, _, kept) = e.snapshot(generation, words)?;
-        return (!kept.is_null()).then_some(kept);
-    }
-    let key = e.key.load(Acquire);
-    if !answers(key, generation) {
-        return None;
-    }
-    let kept = e.view.load(Acquire).cast_const();
-    (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
+    let (_, _, kept) = e.snapshot(generation, words)?;
+    (!kept.is_null()).then_some(kept)
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
@@ -2403,19 +2221,12 @@ fn put_kept(page: &Page, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kep
         page.holds(e);
     }
     let view = Arc::as_ptr(kept).cast_mut();
-    let was = if quick_meta_enabled() {
-        let (shape, shift) = slot_meta(kept.staged.index);
-        let meta = u32::from(shape) | u32::from(shift) << 8;
-        let meta = meta | if of_nothing(&kept.view) { NOTHING } else { 0 };
-        #[cfg(feature = "diagnostics")]
-        let meta = meta | if kept.staged.why != 0 { HAS_WHY } else { 0 };
-        mark_published(&e.used);
-        e.publish(view, kept.key, meta, new)
-    } else {
-        e.view.store(view, Release);
-        mark_published(&e.used);
-        e.key.swap(new, AcqRel)
-    };
+    let (shape, shift) = slot_meta(kept.staged.index);
+    let meta = u32::from(shape) | u32::from(shift) << 8;
+    #[cfg(feature = "diagnostics")]
+    let meta = meta | if kept.staged.why != 0 { HAS_WHY } else { 0 };
+    mark_published(&e.used);
+    let was = e.publish(view, kept.key, meta, new);
     if was != 0 && was != new {
         moved_now();
     }
@@ -2891,11 +2702,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
-    // SAFETY: both go into the same `Kept` just below, and nothing changes
-    // them there.
-    let brief = unsafe { Brief::of(&view, resolved.as_ref(), texture.as_ref()) };
     let kept = Arc::new(Kept {
-        brief,
         staged,
         view,
         is_texture,
@@ -3888,7 +3695,7 @@ pub(super) mod tests {
                 .insert(record.i, record.generation, addr, addr + 64);
         }
         assert!(quick(&record).unwrap().texture);
-        assert_eq!(quick_meta(&record).is_some(), quick_meta_enabled());
+        assert!(quick_meta(&record).is_some());
         let before = moved();
         let second = addr + 128;
         let (other, other_generation) = named(key + 1, second).unwrap();
@@ -3923,13 +3730,8 @@ pub(super) mod tests {
         let words = 5u64 << 32 | 11;
         let key = u64::from(5 | TEXTURE) << 32 | 99;
         e.publish(std::ptr::null_mut(), words, 0xfe47, key);
-        if quick_meta_enabled() {
-            let q = quick_meta(&r).unwrap();
-            assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (99, true, false, 0x47, 0xfe));
-        } else {
-            assert!(quick_meta(&r).is_none());
-            assert_eq!(quick(&r).unwrap().index, 99);
-        }
+        let q = quick_meta(&r).unwrap();
+        assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (99, true, false, 0x47, 0xfe));
         e.publish(std::ptr::null_mut(), words, HAS_WHY | 0xfe47, key);
         assert!(quick_meta(&r).is_none());
     }
@@ -4096,22 +3898,17 @@ pub(super) mod tests {
         assert!(put_kept(page, e, &mut held, &kept, key).is_none());
         drop(held);
         assert_eq!(quick(&record).unwrap().index, 42);
-        assert_eq!(quick_meta_enabled(), crate::draw::opt_flag("LARP_STAGE_QUICK_META"));
-        if quick_meta_enabled() {
-            let q = quick_meta(&record).unwrap();
-            assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (42, true, false, 0, 0));
-            let mut wrong = record;
-            wrong.i ^= 1;
-            wrong.carried = entry_words(&wrong, index, at);
-            assert!(quick_meta(&wrong).is_none());
-            e.version.fetch_add(1, AcqRel);
-            assert!(quick_meta(&record).is_none());
-            // An odd version falls through to the ordinary locked answer.
-            assert!(matches!(take(&record, &live), Got::Staged(t) if t.index() == 42));
-            e.version.fetch_add(1, Release);
-        } else {
-            assert!(quick_meta(&record).is_none());
-        }
+        let q = quick_meta(&record).unwrap();
+        assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (42, true, false, 0, 0));
+        let mut wrong = record;
+        wrong.i ^= 1;
+        wrong.carried = entry_words(&wrong, index, at);
+        assert!(quick_meta(&wrong).is_none());
+        e.version.fetch_add(1, AcqRel);
+        assert!(quick_meta(&record).is_none());
+        // An odd version falls through to the ordinary locked answer.
+        assert!(matches!(take(&record, &live), Got::Staged(t) if t.index() == 42));
+        e.version.fetch_add(1, Release);
         assert!(matches!(take(&record, &live), Got::Staged(t) if t.index() == 42 && t.view() == &view));
         left(0x20000, 0x20001);
         assert!(quick_meta(&record).is_none());
@@ -4772,7 +4569,6 @@ pub(super) mod tests {
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
-            brief: Brief::Whole,
             staged: Staged {
                 slot: 0,
                 index: 0,
@@ -5220,78 +5016,31 @@ pub(super) mod tests {
         e.used.store(0, Relaxed);
         TEST_FRAME.set(Some(50));
 
-        if quick_meta_enabled() {
-            // Quick acceptance must not touch `e.used`.
-            let quick_res = probe_or_take(&record, &live, |_| (0, 0), |q| {
-                assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (77, true, false, 2, 4));
-                Some(q.index)
-            });
-            assert!(matches!(quick_res, ProbeOrTake::Quick(77)));
-            assert_eq!(e.used.load(Relaxed), 0);
+        // Quick acceptance must not touch `e.used`.
+        let quick_res = probe_or_take(&record, &live, |_| (0, 0), |q| {
+            assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (77, true, false, 2, 4));
+            Some(q.index)
+        });
+        assert!(matches!(quick_res, ProbeOrTake::Quick(77)));
+        assert_eq!(e.used.load(Relaxed), 0);
 
-            // Quick rejection falls directly into `Fast` from the same snapshot and touches `e.used`.
-            let fast_res = probe_or_take(&record, &live, |_| (0, 0), |_| None::<u32>);
-            match fast_res {
-                ProbeOrTake::Fast(fast) => {
-                    assert_eq!((fast.index, fast.texture, fast.shape, fast.shift, fast.has_why), (77, true, 2, 4, false));
-                    assert_eq!(fast.taken.index(), 77);
-                    assert_eq!(fast.taken.view(), &view);
-                }
-                _ => panic!("expected ProbeOrTake::Fast on quick rejection"),
+        // Quick rejection falls directly into `Fast` from the same snapshot and touches `e.used`.
+        let fast_res = probe_or_take(&record, &live, |_| (0, 0), |_| None::<u32>);
+        match fast_res {
+            ProbeOrTake::Fast(fast) => {
+                assert_eq!((fast.index, fast.texture, fast.shape, fast.shift, fast.has_why), (77, true, 2, 4, false));
+                assert_eq!(fast.taken.index(), 77);
+                assert_eq!(fast.taken.view(), &view);
             }
-            assert_eq!(e.used.load(Relaxed), 51);
+            _ => panic!("expected ProbeOrTake::Fast on quick rejection"),
+        }
+        assert_eq!(e.used.load(Relaxed), 51);
 
-            // Odd seqlock version falls back to `Slow`.
-            e.version.fetch_add(1, AcqRel);
-            let slow_res = probe_or_take(&record, &live, |_| (0, 0), |_| Some(1u32));
-            assert!(matches!(slow_res, ProbeOrTake::Slow(Got::Staged(t)) if t.index() == 77));
-            e.version.fetch_add(1, Release);
-        }
-        live.end();
-    }
-
-    #[test]
-    fn an_entry_tells_a_view_of_nothing_as_the_view_does() {
-        if run_isolated("descriptor::stage::tests::an_entry_tells_a_view_of_nothing_as_the_view_does") {
-            return;
-        }
-        let mut live = Live::default();
-        live.begin();
-        for (n, resource) in [0usize, 1234, 0].into_iter().enumerate() {
-            let view = View::Shader(resource, None);
-            // Each at an entry of its own: equal views may share a record.
-            let (i, generation) = (n as u32 + 40, 9);
-            let record = Record { i, generation, carried: [0; 5] };
-            let words = u64::from(generation) << 32 | u64::from(i);
-            let mut kept = fake_kept(words, None);
-            {
-                let k = Arc::get_mut(&mut kept).unwrap();
-                k.view = view.clone();
-                k.staged.index = 70 + n as u32;
-            }
-            let (page, e) = TABLE.entry_with_page(i).unwrap();
-            ask_entry(&record);
-            // Nothing kept yet, then a view: neither ask changes the answer.
-            ask_kept(&record);
-            let key = u64::from(generation) << 32 | u64::from(70 + n as u32);
-            assert!(put_kept(page, e, &mut e.kept.lock().unwrap(), &kept, key).is_none());
-            ask_entry(&record);
-            ask_kept(&record);
-            if quick_meta_enabled() {
-                let ProbeOrTake::Fast(fast) = probe_or_take(&record, &live, |_| (0, 0), |_| None::<u32>) else {
-                    panic!("expected ProbeOrTake::Fast");
-                };
-                assert_eq!(fast.nothing, resource == 0);
-                assert_eq!(fast.nothing, of_nothing(fast.taken.view()));
-                assert_eq!(fast.index, 70 + n as u32);
-            }
-        }
-        // Records of no page, and carried ones, are asked for without harm.
-        for generation in [9, PLACED << KIND_SHIFT | 9, MIP << KIND_SHIFT | 9] {
-            let r = Record { i: u32::MAX, generation, carried: [u32::MAX, 1, 0, ENTRY, 1] };
-            ask_entry(&r);
-            ask_kept(&r);
-        }
+        // Odd seqlock version falls back to `Slow`.
+        e.version.fetch_add(1, AcqRel);
+        let slow_res = probe_or_take(&record, &live, |_| (0, 0), |_| Some(1u32));
+        assert!(matches!(slow_res, ProbeOrTake::Slow(Got::Staged(t)) if t.index() == 77));
+        e.version.fetch_add(1, Release);
         live.end();
     }
 }

@@ -281,7 +281,10 @@ const N: usize = FIRST_COPIES + 9;
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn add(i: usize, n: u64) {
-    EVER[i].fetch_add(n, Relaxed);
+    // Só os relatórios de diagnóstico e os testes leem.
+    if cfg!(any(test, feature = "diagnostics")) {
+        EVER[i].fetch_add(n, Relaxed);
+    }
 }
 
 // ----- A texture's buffer -----
@@ -535,7 +538,9 @@ pub(super) fn ran(k: &Kept, frame: u64) {
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
     add(LATENCY_FRAMES, waited);
-    EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+    if cfg!(any(test, feature = "diagnostics")) {
+        EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+    }
 }
 
 // ----- An item's block -----

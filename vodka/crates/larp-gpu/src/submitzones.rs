@@ -138,6 +138,15 @@ pub(crate) fn step(kind: usize) -> Step {
     Step(kind, Instant::now())
 }
 
+/// As [`step`] for the steps of a list, some two thousand a frame: the
+/// clock alone costs there, so only when asked for (`VODKA_PASSOS=1`).
+#[inline]
+pub(crate) fn list_step(kind: impl FnOnce() -> usize) -> Option<Step> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| cfg!(feature = "diagnostics") || std::env::var("VODKA_PASSOS").is_ok_and(|v| v == "1"))
+        .then(|| step(kind()))
+}
+
 impl Drop for Step {
     fn drop(&mut self) {
         let [ns, times] = &STEP_NS[self.0];

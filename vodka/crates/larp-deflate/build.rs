@@ -15,7 +15,17 @@ fn main() {
         panic!("libdeflate: no sources at {} (set LARP_DEFLATE_SRC)", root.display());
     }
     let lib = root.join("lib");
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    // The Rust side's CPU (`target-cpu=x86-64-v3`) does not reach cc.
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") && features.split(',').any(|f| f == "avx2") {
+        if build.get_compiler().is_like_clang_cl() {
+            build.flag("/clang:-march=x86-64-v3").flag("/clang:-ffp-contract=off");
+        } else if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+            build.flag("-march=x86-64-v3").flag("-ffp-contract=off");
+        }
+    }
+    build
         .include(&root)
         // (Its atomics, `stdatomic.h`, need C11: `/std:c11` under MSVC.)
         .std("c11")

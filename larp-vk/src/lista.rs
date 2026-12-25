@@ -4,7 +4,7 @@
 //! comando que depende delas.
 use crate::{Base, R, raiz::Raiz};
 use ash::vk::{self, AccessFlags2 as A, ImageAspectFlags as P, PipelineStageFlags2 as S};
-use std::sync::Arc;
+use std::mem::MaybeUninit;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub struct Alvos {
@@ -18,7 +18,7 @@ pub struct Alvos {
 
 /// Os parâmetros de um dos lados: desenho ou computação.
 struct Lado {
-    raiz: Option<(Arc<Raiz>, vk::PipelineLayout)>,
+    raiz: Option<(&'static Raiz, vk::PipelineLayout)>,
     palavras: [u32; 64],
     /// A faixa a mandar.
     sujas: (u32, u32),
@@ -95,6 +95,10 @@ pub struct Lista<'b> {
     topo: (vk::PrimitiveTopology, bool),
     topo_posta: Option<(vk::PrimitiveTopology, bool)>,
     com_malha: bool,
+    /// O estado dinâmico já gravado (números em bits), para não regravar igual.
+    constantes: [u32; 4],
+    referencia: u32,
+    fundo: [u32; 2],
     /// Há esperas ou limpezas por gravar.
     pendente: bool,
     esperas: [Espera; 8],
@@ -130,6 +134,7 @@ impl<'b> Lista<'b> {
             b, c: vk::CommandBuffer::null(), lados: [Lado::novo(), Lado::novo()], alvos: Alvos::default(), ids: [0; 9], camadas: 1, aberto: false,
             heaps: [0; 2], heaps_sujos: false, vistas: Default::default(), recortes: Default::default(), quantas: (0, 0), vistas_sujas: true,
             topo: (vk::PrimitiveTopology::TRIANGLE_LIST, false), topo_posta: None, com_malha: false, pendente: false,
+            constantes: [1f32.to_bits(); 4], referencia: 0, fundo: [0f32.to_bits(), 1f32.to_bits()],
             esperas: [NADA; 8], ne: 0, imagens: Vec::new(), limpezas: Vec::new(), obras: Vec::new(), escritos: [0; 24], nx: 0, conta: Default::default(),
         }
     }
@@ -147,9 +152,9 @@ impl<'b> Lista<'b> {
     /// # Safety
     /// Como `abre`; `desenha`: a fila de `c` é a gráfica.
     pub unsafe fn comeca(&mut self, c: vk::CommandBuffer, desenha: bool, uso: vk::CommandBufferUsageFlags) -> R<()> {
-        let (mut im, mut li) = (std::mem::take(&mut self.imagens), std::mem::take(&mut self.limpezas));
-        (im.clear(), li.clear());
-        *self = Lista { c, imagens: im, limpezas: li, ..Self::nova(self.b) };
+        let (mut im, mut li, mut ob) = (std::mem::take(&mut self.imagens), std::mem::take(&mut self.limpezas), std::mem::take(&mut self.obras));
+        (im.clear(), li.clear(), ob.clear());
+        *self = Lista { c, imagens: im, limpezas: li, obras: ob, ..Self::nova(self.b) };
         // SAFETY: a de quem chama.
         unsafe {
             self.b.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default().flags(uso))?;
@@ -161,6 +166,30 @@ impl<'b> Lista<'b> {
         }
         self.relogio('(', u64::from(desenha), 0);
         Ok(())
+    }
+    /// As constantes de mistura; só grava se mudaram.
+    pub fn mistura(&mut self, v: [f32; 4]) {
+        if self.constantes != v.map(f32::to_bits) {
+            self.constantes = v.map(f32::to_bits);
+            // SAFETY: lista aberta.
+            unsafe { self.b.dev.cmd_set_blend_constants(self.c, &v) };
+        }
+    }
+    /// A referência do estêncil; só grava se mudou.
+    pub fn estencil(&mut self, v: u32) {
+        if self.referencia != v {
+            self.referencia = v;
+            // SAFETY: lista aberta.
+            unsafe { self.b.dev.cmd_set_stencil_reference(self.c, vk::StencilFaceFlags::FRONT_AND_BACK, v) };
+        }
+    }
+    /// Os limites de profundidade; só grava se mudaram.
+    pub fn limites(&mut self, min: f32, max: f32) {
+        if self.fundo != [min.to_bits(), max.to_bits()] {
+            self.fundo = [min.to_bits(), max.to_bits()];
+            // SAFETY: lista aberta.
+            unsafe { self.b.dev.cmd_set_depth_bounds(self.c, min, max) };
+        }
     }
     /// # Safety
     /// Tudo o que a lista usa vive até a placa terminar.
@@ -185,10 +214,10 @@ impl<'b> Lista<'b> {
             self.heaps_sujos = true;
         }
     }
-    pub fn raiz(&mut self, compute: bool, r: &Arc<Raiz>, layout: vk::PipelineLayout) {
+    pub fn raiz(&mut self, compute: bool, r: &'static Raiz, layout: vk::PipelineLayout) {
         let l = &mut self.lados[usize::from(compute)];
         if l.raiz.as_ref().is_none_or(|x| x.1 != layout) {
-            l.raiz = Some((r.clone(), layout));
+            l.raiz = Some((r, layout));
             l.sujas = (0, r.enviadas());
             l.tabelas = true;
         }
@@ -483,6 +512,8 @@ impl<'b> Lista<'b> {
         }
         let l = &mut self.lados[i];
         let (r, layout) = l.raiz.as_ref().expect("assinatura antes do desenho");
+        let enviadas = r.enviadas();
+        let (de, ate) = std::mem::replace(&mut l.sujas, (64, 0));
         // SAFETY: lista aberta; o layout é o do pipeline.
         unsafe {
             if std::mem::take(&mut l.tabelas) {
@@ -494,26 +525,25 @@ impl<'b> Lista<'b> {
             }
             let sujos = std::mem::take(&mut l.blocos);
             if let Some(e) = self.b.empurra.as_ref().filter(|_| sujos != 0) {
-                let mut info = [vk::DescriptorBufferInfo::default().range(vk::WHOLE_SIZE); 32];
-                let mut w = [vk::WriteDescriptorSet::default(); 32];
-                let (mut n, fim) = (0, r.enviadas() as usize);
-                for k in (0..r.blocos as usize).filter(|k| sujos & 1 << k != 0) {
+                let mut info = [const { MaybeUninit::<vk::DescriptorBufferInfo>::uninit() }; 32];
+                let mut w = [const { MaybeUninit::<vk::WriteDescriptorSet>::uninit() }; 32];
+                let (mut n, mut faltam, fim) = (0, sujos, enviadas as usize);
+                while faltam != 0 {
+                    let k = faltam.trailing_zeros() as usize;
+                    faltam &= faltam - 1;
                     let o = fim + 2 * k;
                     // Um endereço nulo ou de ninguém lê zero.
-                    if let Some((b, em, resta)) = crate::raiz::acha_buffer(u64::from(l.palavras[o]) | u64::from(l.palavras[o + 1]) << 32) {
-                        info[n] = vk::DescriptorBufferInfo { buffer: b, offset: em, range: resta.min(1 << 16) };
-                    }
-                    w[n].dst_binding = k as u32;
+                    let onde: *const _ = info[n].write(match crate::raiz::acha_buffer(u64::from(l.palavras[o]) | u64::from(l.palavras[o + 1]) << 32) {
+                        Some((b, em, resta)) => vk::DescriptorBufferInfo { buffer: b, offset: em, range: resta.min(1 << 16) },
+                        None => vk::DescriptorBufferInfo::default().range(vk::WHOLE_SIZE),
+                    });
+                    w[n].write(vk::WriteDescriptorSet { dst_binding: k as u32, descriptor_type: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1, p_buffer_info: onde, ..Default::default() });
                     n += 1;
                 }
-                for (w, i) in w[..n].iter_mut().zip(&info) {
-                    w.descriptor_type = vk::DescriptorType::UNIFORM_BUFFER;
-                    w.descriptor_count = 1;
-                    w.p_buffer_info = i;
-                }
-                e.cmd_push_descriptor_set(self.c, PONTO[i], *layout, r.conjunto_dos_blocos(), &w[..n]);
+                // As `n` primeiras foram escritas, e `info` vive até o fim da chamada.
+                let w = std::slice::from_raw_parts(w.as_ptr().cast::<vk::WriteDescriptorSet>(), n);
+                e.cmd_push_descriptor_set(self.c, PONTO[i], *layout, r.conjunto_dos_blocos(), w);
             }
-            let (de, ate) = std::mem::replace(&mut l.sujas, (64, 0));
             if de >= ate {
                 return;
             }
@@ -523,7 +553,9 @@ impl<'b> Lista<'b> {
         // As push constants são uma só para os dois lados: o outro remanda as dele.
         let o = &mut self.lados[1 - i];
         if let Some((r, _)) = &o.raiz {
-            o.sujas = (0, r.enviadas());
+            // Com a mesma faixa, o que não foi escrito aqui continua valendo.
+            let n = r.enviadas();
+            o.sujas = if n == enviadas { (o.sujas.0.min(de), o.sujas.1.max(ate)) } else { (0, n) };
         }
     }
     fn antes_de_desenhar(&mut self) {
@@ -547,7 +579,7 @@ impl<'b> Lista<'b> {
     fn marco(&self, i: usize, que: impl FnOnce() -> String) {
         if self.b.diag.is_some() {
             let l = &self.lados[i];
-            self.b.marca(self.c, l.pipeline, l.raiz.as_ref().map(|r| &r.0), &l.palavras, que);
+            self.b.marca(self.c, l.pipeline, l.raiz.map(|r| r.0), &l.palavras, que);
         }
     }
     fn antes_de_computar(&mut self) {

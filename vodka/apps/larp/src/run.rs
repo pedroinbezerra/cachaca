@@ -39,7 +39,7 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let prepared = larp_loader::prepare(original)?;
     let hash = prepared.original_hash.to_hex();
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -60,12 +60,9 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
-    // The program is mapped from the copy `load` wrote: the file's bytes
-    // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: one run's memory map).
+    // The program is mapped from the copy `load` wrote: the patched bytes
+    // are not read again, and would be held for the whole run.
     drop(prepared);
-    drop(original);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
@@ -335,6 +332,15 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Depois de todos os remendos no código e antes de ele rodar.
+    {
+        unsafe extern "C" {
+            #[link_name = "__ImageBase"]
+            static NOSSA_BASE: u8;
+        }
+        // SAFETY: os dois módulos estão mapeados e ficam até o fim do processo.
+        unsafe { larp_loader::juntar_codigo(&[("jogo", image.base()), ("vodka", &raw const NOSSA_BASE as usize)]) };
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main

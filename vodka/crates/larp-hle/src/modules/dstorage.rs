@@ -531,6 +531,8 @@ struct Scheduler {
     lanes: Mutex<Lanes>,
     /// Requests to start, or staging space freed.
     work: Condvar,
+    /// Where burst workers sleep: woken only while the backlog asks for them.
+    burst_work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
 }
@@ -733,6 +735,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 finished_waiters: 0,
             }),
             work: Condvar::new(),
+            burst_work: Condvar::new(),
             finished: Condvar::new(),
         });
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -802,6 +805,9 @@ impl Scheduler {
     fn wake_staging(&self, lanes: &mut Lanes) {
         if std::mem::take(&mut lanes.starved) {
             self.work.notify_all();
+            if lanes.burst_needed() {
+                self.burst_work.notify_all();
+            }
         }
     }
 }
@@ -911,9 +917,11 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let mut current = base;
     let _ = set_worker_priority(base, burst);
+    // Burst workers sleep apart, so a wake they cannot use skips them.
+    let wakes = if burst { &scheduler.burst_work } else { &scheduler.work };
     let mut lanes = scheduler.lock();
     loop {
-        let mut job = match lanes.start_for(burst, guard, &scheduler.work) {
+        let mut job = match lanes.start_for(burst, guard, &scheduler.burst_work) {
             Some(job) => job,
             None => {
                 if current != base {
@@ -928,14 +936,14 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                     }
                     // Avoid spinning when the OS rejects demotion; retry on the
                     // next wake/job while keeping `current` accurate.
-                    if let Some(next) = lanes.start_for(burst, guard, &scheduler.work) {
+                    if let Some(next) = lanes.start_for(burst, guard, &scheduler.burst_work) {
                         next
                     } else {
-                        lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                        lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
                         continue;
                     }
                 } else {
-                    lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                    lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
             }
@@ -988,7 +996,7 @@ impl Lanes {
     /// threshold or a High/Realtime lane (`class >= 2`) is waiting while the
     /// primary workers are occupied. Declining due to low load must not mark
     /// staging as starved or count a refusal.
-    fn start_for(&mut self, burst: bool, guard: bool, work: &Condvar) -> Option<Job> {
+    fn start_for(&mut self, burst: bool, guard: bool, burst_work: &Condvar) -> Option<Job> {
         if burst && !self.burst_needed() {
             return None;
         }
@@ -998,7 +1006,7 @@ impl Lanes {
             // A helper can wake on submit, see an idle primary, and sleep
             // again. Taking the last primary changes that predicate too.
             if self.busy_primaries == self.primary_workers && self.burst_needed() {
-                work.notify_all();
+                burst_work.notify_all();
             }
         }
         Some(job)
@@ -1602,6 +1610,9 @@ impl Scheduler {
             if submit {
                 lanes.submit(id);
                 self.work.notify_all();
+                if lanes.burst_needed() {
+                    self.burst_work.notify_all();
+                }
                 continue;
             }
             lanes.finished_waiters += 1;
@@ -1639,11 +1650,15 @@ impl Scheduler {
     fn submit_explicit(&self, id: u64) -> bool {
         let mut lanes = self.lock();
         let wake = lanes.submit(id);
+        let burst = wake && lanes.burst_needed();
         // Workers recheck the lane predicate under this lock. Release it first
         // so a woken worker can start a read without contending with Submit.
         drop(lanes);
         if wake {
             self.work.notify_all();
+        }
+        if burst {
+            self.burst_work.notify_all();
         }
         wake
     }
@@ -2358,6 +2373,7 @@ mod queue_tests {
         let scheduler = Scheduler {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
+            burst_work: Condvar::new(),
             finished: Condvar::new(),
         };
         std::thread::scope(|scope| {
@@ -2365,16 +2381,16 @@ mod queue_tests {
             let s = &scheduler;
             let helper = scope.spawn(move || {
                 let mut lanes = s.lock();
-                assert!(lanes.start_for(true, false, &s.work).is_none());
+                assert!(lanes.start_for(true, false, &s.burst_work).is_none());
                 // The primaries cannot acquire the lock until the helper waits.
                 ready.send(()).unwrap();
                 let deadline = Instant::now() + LIMIT;
                 loop {
                     let left = deadline.saturating_duration_since(Instant::now());
-                    let (guard, timeout) = s.work.wait_timeout(lanes, left).unwrap();
+                    let (guard, timeout) = s.burst_work.wait_timeout(lanes, left).unwrap();
                     lanes = guard;
                     assert!(!timeout.timed_out() && Instant::now() < deadline, "helper stayed asleep");
-                    if let Some(job) = lanes.start_for(true, false, &s.work) {
+                    if let Some(job) = lanes.start_for(true, false, &s.burst_work) {
                         lanes.finish(&job, Ok(()));
                         return job.seq;
                     }
@@ -2382,9 +2398,9 @@ mod queue_tests {
             });
             waiting.recv_timeout(LIMIT).unwrap();
             let mut lanes = scheduler.lock();
-            let first = lanes.start_for(false, false, &scheduler.work).unwrap();
+            let first = lanes.start_for(false, false, &scheduler.burst_work).unwrap();
             assert!(!lanes.burst_needed());
-            let second = lanes.start_for(false, false, &scheduler.work).unwrap();
+            let second = lanes.start_for(false, false, &scheduler.burst_work).unwrap();
             drop(lanes);
             assert_eq!(helper.join().unwrap(), 2);
             let mut lanes = scheduler.lock();
@@ -2628,6 +2644,7 @@ mod queue_tests {
         let scheduler = Scheduler {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
+            burst_work: Condvar::new(),
             finished: Condvar::new(),
         };
         let read = |at: usize| {
@@ -2703,6 +2720,7 @@ mod queue_tests {
         let scheduler = Scheduler {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
+            burst_work: Condvar::new(),
             finished: Condvar::new(),
         };
         let read = |i: usize| {
@@ -2808,6 +2826,7 @@ mod queue_tests {
         let scheduler = Scheduler {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
+            burst_work: Condvar::new(),
             finished: Condvar::new(),
         };
         let array: Array = Instance::create(
@@ -3240,6 +3259,7 @@ mod queue_tests {
         let scheduler = Scheduler {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
+            burst_work: Condvar::new(),
             finished: Condvar::new(),
         };
         std::thread::scope(|scope| {
@@ -3632,7 +3652,12 @@ mod queue_tests {
     }
 
     fn test_scheduler(lanes: Lanes) -> Scheduler {
-        Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() }
+        Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            burst_work: Condvar::new(),
+            finished: Condvar::new(),
+        }
     }
 
     #[test]

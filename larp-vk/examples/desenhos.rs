@@ -19,7 +19,7 @@ fn main() {
         let _ = BUF.set((dados.buffer, dados.endereco));
         empurra_constantes(&b, |e| BUF.get().and_then(|x| e.checked_sub(x.1).filter(|o| *o < 1 << 20).map(|o| (x.0, o, (1 << 20) - o))));
         let blocos = |n: u32| (0..n).map(|i| (TODOS, Param::Endereco { classe: 'b', reg: 1 + i, espaco: 0 }));
-        let faz_raiz = || Arc::new(Raiz::nova(std::iter::once((TODOS, Param::Constantes { reg: 0, espaco: 0, palavras: 4 })).chain(blocos(3)).collect(), vec![]).unwrap());
+        let faz_raiz = || solta(Raiz::nova(std::iter::once((TODOS, Param::Constantes { reg: 0, espaco: 0, palavras: 4 })).chain(blocos(3)).collect(), vec![]).unwrap());
         let r = faz_raiz();
         let lay = r.layout(&b).unwrap();
         let ps = [include_bytes!("desenhos.a.dxil").as_slice(), include_bytes!("desenhos.b.dxil"), include_bytes!("desenhos.c.dxil")].map(|d| {
@@ -50,7 +50,7 @@ fn main() {
             let vista = vk::Viewport { x: 0., y: 0., width: 64., height: 64., min_depth: 0., max_depth: 1. };
             l.vistas(&[vista]);
             l.recortes(&[ext.into()]);
-            l.raiz(false, &r, lay);
+            l.raiz(false, r, lay);
             l.pipeline(false, ps[0]);
             l.constantes(false, 0, 0, &[0; 4]);
             (1..4).for_each(|k| l.endereco(false, k, dados.endereco));
@@ -85,4 +85,9 @@ fn main() {
         }
         std::process::exit(0);
     }
+}
+
+/// A assinatura vive até o fim, como no jogo.
+fn solta<T>(x: T) -> &'static T {
+    Box::leak(Box::new(x))
 }

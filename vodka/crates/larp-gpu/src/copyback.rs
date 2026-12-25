@@ -99,7 +99,10 @@ const N: usize = 10;
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn add(i: usize, n: u64) {
-    EVER[i].fetch_add(n, Relaxed);
+    // Só os relatórios de diagnóstico e os testes leem.
+    if cfg!(any(test, feature = "diagnostics")) {
+        EVER[i].fetch_add(n, Relaxed);
+    }
 }
 
 // ----- Read Maps -----

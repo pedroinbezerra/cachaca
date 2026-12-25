@@ -662,10 +662,12 @@ pub(crate) fn ready(
             continue;
         }
         let count = |w: usize, bytes: u64| {
-            WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            if cfg!(feature = "diagnostics") {
+                WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
         };
-        if each == 2 {
+        if cfg!(feature = "diagnostics") && each == 2 {
             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         for c in m.copies.iter().flatten() {

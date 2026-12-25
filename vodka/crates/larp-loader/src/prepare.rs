@@ -41,9 +41,12 @@ impl PreparedImage {
 ///   the image, but callbacks only run when we call them (after binding);
 ///   its base relocation is made a no-op so the 0 survives a rebase;
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
-pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
-    let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+///
+/// The original's own buffer is patched: no second copy of the image.
+pub fn prepare(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    let mut bytes = original;
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -111,7 +114,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -234,7 +237,7 @@ mod tests {
     #[test]
     fn only_the_callback_pointer_relocation_is_cleared() {
         let original = image(0x1000, 0x1000, &[0xa010, 0xa018, 0x3018, 0]);
-        let prepared = prepare(&original).unwrap();
+        let prepared = prepare(original).unwrap();
         assert_eq!(layout::read_u64(&prepared.bytes, 0x418), Some(0));
         assert_eq!(u16_at(&prepared.bytes, DATA + 8), 0xa010);
         assert_eq!(u16_at(&prepared.bytes, DATA + 10), 0);
@@ -245,7 +248,7 @@ mod tests {
     #[test]
     fn overflowing_relocations_are_skipped_individually() {
         let original = image(0x1000, 0xffff_fff0, &[0xa010, 0xa008]);
-        let prepared = prepare(&original).unwrap();
+        let prepared = prepare(original.clone()).unwrap();
         assert_eq!(
             dir64_relocations(&original, &prepared.info),
             [(DATA + 10, 0xffff_fff8)]
@@ -256,7 +259,7 @@ mod tests {
     #[test]
     fn overflowing_tls_field_never_matches_a_low_relocation() {
         let original = image(0xffff_fff8, 0, &[0xa010, 0]);
-        let prepared = prepare(&original).unwrap();
+        let prepared = prepare(original).unwrap();
         assert_eq!(layout::read_u64(&prepared.bytes, 0x418), Some(0));
         assert_eq!(u16_at(&prepared.bytes, DATA + 8), 0xa010);
     }

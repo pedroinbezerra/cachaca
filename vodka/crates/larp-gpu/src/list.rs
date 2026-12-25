@@ -269,7 +269,20 @@ pub(crate) fn host_lists_of(this: This) -> smallvec::SmallVec<[Borrowed; 2]> {
         return smallvec::SmallVec::new();
     }
     let list = locked_recording(this);
+    parts_of(&list)
+}
+
+fn parts_of(list: &Recorded) -> smallvec::SmallVec<[Borrowed; 2]> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).cloned().map(Borrowed).collect()
+}
+
+/// [`host_lists_of`], and whether the list has setup syncs, under one lock.
+pub(crate) fn host_lists_and_sync(this: This) -> (smallvec::SmallVec<[Borrowed; 2]>, bool) {
+    if this.is_null() {
+        return (smallvec::SmallVec::new(), false);
+    }
+    let list = locked_recording(this);
+    (parts_of(&list), list.syncs != 0)
 }
 
 /// The last owner of a thin recording is returning its closed back to the
@@ -299,10 +312,6 @@ pub(super) fn release_back(this: This) -> bool {
     // Do that off-lock, even when the shell will fit in BACKS.
     drop((gate, uploads, earlier, host));
     pristine
-}
-
-pub(crate) fn has_setup_sync(this: This) -> bool {
-    !this.is_null() && locked_recording(this).syncs != 0
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -688,7 +697,7 @@ fn cut(this: This, wait: ValueWait) {
     let open = crate::query::hand_over(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+    if tracing::enabled!(tracing::Level::DEBUG) && CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(parts = list.earlier.len() + 2, "command lists: a list is cut at a wait for a memory value");
     }
     if let Some(done) = list.host.replace(HostLease::new(fresh)) {
@@ -712,7 +721,7 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: std::sync::Mutex<Option<crate::host::FastSet<u64>>> = std::sync::Mutex::new(None);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -788,7 +797,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     current.end_at_write();
     current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+    if tracing::enabled!(tracing::Level::DEBUG) && ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(
             parts = list.earlier.len() + 2,
             address = format_args!("{address:#x}"),
@@ -1154,7 +1163,10 @@ extern "system" fn close(this: This) -> HRESULT {
         // SAFETY: the title passes one of our lists; closed on its recording thread.
         let list = unsafe { recording(this) };
         if let Some(host) = list.host.as_ref() {
-            list.state.settle_before_close(host);
+            {
+                let _timed = crate::dentro::time(crate::dentro::T::LSettle);
+                list.state.settle_before_close(host);
+            }
             host.close_title();
             list.closed = true;
         }

@@ -1771,8 +1771,44 @@ fn queue(p: &Arc<Pending>) -> bool {
 
 /// Whether the warm manifest names a blob for `p` and it is on disk.
 fn left_prepared(p: &Pending) -> bool {
+    key_left_prepared(&p.key)
+}
+
+fn key_left_prepared(key: &str) -> bool {
     super::manifest::mode() == super::manifest::Mode::On
-        && super::manifest::expected(&p.key).is_some_and(|name| super::blobs::on_disk(&name))
+        && super::manifest::expected(key).is_some_and(|name| super::blobs::on_disk(&name))
+}
+
+/// A listed creation that [`queue`] would only release at once: its key, if
+/// so. Said of the resolved shaders, before a [`Pending`] is built for it;
+/// anything that could tell it apart from the record (a shader resolved
+/// under another stage, one that makes it drawn) says no. The caller has
+/// ruled out what holds for the whole run.
+fn listed_passed_over(
+    recorded: &[(&str, String)],
+    shaders: &[Arc<Shader>],
+    graphics: Option<&GraphicsState>,
+    drawn: &HashSet<String>,
+) -> Option<String> {
+    let names = recorded.iter().map(|(stage, hash)| (*stage, hash.as_str()));
+    if shaders.is_empty()
+        || !names.clone().eq(shaders.iter().map(|s| (s.stage, s.hash.as_str())))
+        || matches!(shaders, [only] if only.stage == "compute")
+        || shaders.iter().any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        || super::skipped_shader(shaders).is_some()
+    {
+        return None;
+    }
+    let key = key_of(names, graphics);
+    (!drawn.contains(&key) && key_left_prepared(&key)).then_some(key)
+}
+
+/// What the listing has for a record.
+enum Resolved {
+    Pending(Arc<Pending>),
+    /// [`listed_passed_over`]: kept only in case its target set turns out to
+    /// have a quad mask variant that must be made.
+    PassedOver { record: super::created::Listed, shaders: Vec<Arc<Shader>>, key: String, target_set: Option<String> },
 }
 
 /// Whether a prepared pipeline is still made ahead of any draw: compute
@@ -2092,6 +2128,11 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
         let stored_shaders = containers.len();
         let mut target_sets = HashSet::new();
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
+        // What `queue` would release at once gets no `Pending`; the title's
+        // creation of it goes through the same `queue`.
+        let may_pass_over = !lazy && !predict && !so_prepara() && !keeps_unseen_graphics();
+        // The keys passed over so, counted as `queue` would have.
+        let mut passed_over = HashSet::new();
         let resolved = list.into_iter().filter_map(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -2109,7 +2150,19 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
                 without_shader += 1;
                 return None;
             };
-            let p = Pending::new(shaders, listed.graphics());
+            let graphics = listed.graphics();
+            if may_pass_over
+                && let Some(key) = listed_passed_over(&listed.shaders, &shaders, graphics.as_deref(), drawn_keys)
+            {
+                let target_set = graphics.as_ref().filter(|_| !with_variant.is_empty()).map(|g| g.target_set());
+                if let Some(set) = &target_set
+                    && with_variant.contains(&key)
+                {
+                    target_sets.insert(set.clone());
+                }
+                return Some(Resolved::PassedOver { record: listed, shaders, key, target_set });
+            }
+            let p = Pending::new(shaders, graphics);
             if lazy && listed_quad_key(&listed.shaders, &p).as_ref() != p.key() {
                 // A shared container resolved with a different stage.
                 // Let live creation supply this record instead.
@@ -2122,7 +2175,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
             {
                 target_sets.insert(g.target_set());
             }
-            Some(shared(p))
+            Some(Resolved::Pending(shared(p)))
         });
         let mut related_preloads = 0;
         let mut enqueue = |p: Arc<Pending>, variant: bool| {
@@ -2150,21 +2203,49 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
             }
         };
         if lazy {
-            for p in resolved {
+            // Nothing is passed over in lazy replay.
+            for p in resolved.filter_map(|r| match r {
+                Resolved::Pending(p) => Some(p),
+                Resolved::PassedOver { .. } => None,
+            }) {
                 let (_, variant) = drawn_history(p.key(), drawn_keys, with_variant);
                 enqueue(p, variant);
             }
         } else if with_variant.is_empty() {
-            resolved.for_each(|p| enqueue(p, false));
+            resolved.for_each(|r| match r {
+                Resolved::Pending(p) => enqueue(p, false),
+                Resolved::PassedOver { key, .. } => {
+                    passed_over.insert(key);
+                }
+            });
         } else {
             // A late record can select an earlier pipeline. Consume the list
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
-            for p in pending {
-                let variant = !target_sets.is_empty()
-                    && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-                enqueue(p, variant);
+            for r in pending {
+                match r {
+                    Resolved::Pending(p) => {
+                        let variant = !target_sets.is_empty()
+                            && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+                        enqueue(p, variant);
+                    }
+                    Resolved::PassedOver { record, shaders, key, target_set } => {
+                        let quad = target_set
+                            .is_some_and(|set| target_sets.contains(&set))
+                            .then(|| quad_key(&key));
+                        match quad {
+                            // Its variant has to be made: build both after all.
+                            Some(quad) if drawn_keys.contains(&quad) || !key_left_prepared(&quad) => {
+                                enqueue(shared(Pending::new(shaders, record.graphics())), true);
+                            }
+                            quad => {
+                                passed_over.insert(key);
+                                passed_over.extend(quad);
+                            }
+                        }
+                    }
+                }
             }
         }
         tracing::info!(
@@ -2174,7 +2255,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
             selected,
             stored_shaders,
             queued,
-            prepared_not_created = super::manifest::SKIPPED.load(Ordering::Relaxed),
+            prepared_not_created = super::manifest::SKIPPED.load(Ordering::Relaxed) + passed_over.len() as u64,
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
             their_target_sets = target_sets.len(),
@@ -4780,7 +4861,7 @@ mod tests {
             stage,
             hash: hash.to_owned(),
             cull: false,
-            container: Vec::new(),
+            container: Vec::new().into(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),
             translated: OnceLock::new(),

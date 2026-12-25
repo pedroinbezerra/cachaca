@@ -456,6 +456,14 @@ enum HeapDrain {
     Final,
 }
 
+/// `VODKA_COPIA_DISJUNTA=1` (off by default): a second drain of buffer
+/// objects' bytes joins the open copy list unless it writes bytes the list
+/// writes already ([`Host::small_send`]).
+fn disjoint_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_COPIA_DISJUNTA").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Bytes worth a copy list of their own while the submission is prepared.
 /// Its close, execute and signal take the submitting thread about 0.1 ms,
 /// in which the copy engine moves more than 1 MiB.
@@ -586,6 +594,9 @@ unsafe fn upload_textures(host: &Host, list: &ID3D12GraphicsCommandList, uploads
             return;
         }
         for (texture, _, buffer, places) in uploads {
+            if places.len() > 1 && crate::motor::joins_textures() && crate::motor::copy_places(list, texture, buffer, places) {
+                continue;
+            }
             for &(subresource, footprint) in places {
                 let to = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(*texture),
@@ -607,6 +618,7 @@ impl CopyBatch {
     fn record<R: std::borrow::Borrow<ID3D12Resource>>(&mut self, host: &Host, copies: &[CopyUp<R>], behind_tiles: bool) {
         let _zone = larp_tracy::zone!("copy_send");
         let vulkan = vk_copies(host);
+        let ours = crate::motor::vulkan();
         let mut regions = Vec::new();
         self.record_with(
             copies.len(),
@@ -615,7 +627,7 @@ impl CopyBatch {
             || host.copy_list().unwrap_or_else(|| fail(format_args!("no list for the copy queue"))),
             |(_, list), i, at, offset, len| {
                 let copy = &copies[i];
-                if vulkan.is_some() {
+                if ours || vulkan.is_some() {
                     let raw = |r: &R| r.borrow().as_raw() as usize;
                     regions.push(crate::vk::region(raw(&copy.to), at, raw(&copy.from), offset, len));
                 } else {
@@ -626,7 +638,10 @@ impl CopyBatch {
                 copy.class
             },
         );
-        if let (Some(vulkan), Some((_, list)), false) = (vulkan, &self.open, regions.is_empty()) {
+        if let (true, Some((_, list))) = (ours, &self.open) {
+            // SAFETY: as above; the plan's regions write disjoint bytes.
+            crate::submitzones::host(|| unsafe { crate::motor::copy_regions(list, &mut regions) });
+        } else if let (Some(vulkan), Some((_, list)), false) = (vulkan, &self.open, regions.is_empty()) {
             // SAFETY: as above; the plan's regions write disjoint bytes.
             crate::submitzones::host(|| unsafe {
                 if regions.len() < VK_COPIES_LEAST || !vulkan.record(list, &mut regions) {
@@ -850,6 +865,16 @@ mod copy_span_tests {
     }
 
     #[test]
+    fn object_drains_meet_only_on_the_same_bytes() {
+        let up = |to, at, len| copy_stream::Upload { to, from: 7, at, offset: 0, len, class: CopyClass::Object as usize };
+        let mut batch: CopyBatch<()> = CopyBatch::new();
+        batch.heap.add(1, |_| up(1, 0, 64));
+        let other = |from| move |i: usize| if i == 0 { up(2, 0, 64) } else { up(1, from, 8) };
+        assert!(!batch.heap.meets(2, other(64)));
+        assert!(batch.heap.meets(2, other(63)));
+    }
+
+    #[test]
     fn overflowing_upload_end_keeps_the_overlap_at_the_top_of_the_buffer() {
         let end = u64::MAX;
         let spans = copy_spans([(1, end - 8, 8), (1, end - 4, 8)].into_iter());
@@ -964,6 +989,9 @@ pub(crate) fn fresh_id() -> u64 {
 /// Notes in `used` that it was used at this [`moment`]: stored only where
 /// that changes, so that threads binding the same object within a tenth of
 /// a second read its line and leave it shared.
+/// How many of a list's last texture writes it notes.
+const TEXTURES_WROTE: usize = 32;
+
 pub(crate) fn note_used(used: &std::sync::atomic::AtomicU64) {
     let now = moment();
     if used.load(Ordering::Relaxed) != now {
@@ -1492,11 +1520,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
+        retired.extract_if(.., |(at, _)| *at <= finished).collect()
     };
     drop_retired(done.into_iter().map(|(_, object)| object));
 }
@@ -1706,6 +1730,9 @@ static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 /// The thread that holds the submission lock starts (`on`) or stops
 /// working; whether it worked until now.
 fn working(on: bool) -> bool {
+    if !card_clock_enabled() {
+        return false;
+    }
     let now = now_us() + 1;
     let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
     if since != 0 {
@@ -2058,6 +2085,9 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
@@ -2069,6 +2099,9 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
     while let Some(&(flown, since)) = p.flying.front() {
@@ -3785,6 +3818,8 @@ pub(crate) struct HostList {
     /// ([`HostList::texture_writes`]).
     uses_changed: std::sync::atomic::AtomicU64,
     texture_writes: std::sync::atomic::AtomicU64,
+    /// The host copies of the last of those writes ([`HostList::textures_written`]).
+    textures_wrote: [std::sync::atomic::AtomicUsize; TEXTURES_WROTE],
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
@@ -6672,6 +6707,10 @@ fn inflight_fetch() -> bool {
 /// flight whose flagged pieces find no free slot lands the old way.
 const INFLIGHT_FETCH_BYTES: u64 = 64 << 20;
 
+/// The most slots any flagged piece's ticket has asked for at once, for the
+/// run (beyond [`inflight_slots`] where one found none).
+static INFLIGHT_PEAK: AtomicU32 = AtomicU32::new(0);
+
 /// A slot of [`CARD_FETCH`]: a 64 KiB piece as the compare cuts it, widened
 /// to 16 bytes at both ends (one more 16-byte step where the copy does not
 /// start at a multiple of 16 in its piece).
@@ -7000,8 +7039,8 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
-    /// What else the list's commands need alive until it has run: a DLSS
-    /// feature it evaluated (`crate::dlss`).
+    /// What else the list's commands need alive until it has run: ray
+    /// tracing's scratch and structures ([`HostList::hold`]).
     held: Vec<Box<dyn std::any::Any + Send>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
@@ -10571,6 +10610,7 @@ impl Host {
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                textures_wrote: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None]),
                 budget: OnceLock::new(),
@@ -10762,18 +10802,23 @@ impl Host {
                         };
                         order_uav_inputs(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
                         // Each into bytes of its own, so in one command or many.
-                        let vulkan = (title.is_none() && fills.len() >= VK_COPIES_LEAST)
-                            .then(|| host().and_then(vk_copies))
-                            .flatten()
-                            .is_some_and(|copies| {
-                                let mut regions: Vec<_> = fills
-                                    .iter()
-                                    .map(|(chunk, at, shadow, from, len)| {
-                                        crate::vk::region(chunk.as_raw() as usize, *at, shadow.buffer.as_raw() as usize, *from, *len)
-                                    })
-                                    .collect();
-                                copies.record(list, &mut regions)
-                            });
+                        let regions = || -> Vec<_> {
+                            fills
+                                .iter()
+                                .map(|(chunk, at, shadow, from, len)| {
+                                    crate::vk::region(chunk.as_raw() as usize, *at, shadow.buffer.as_raw() as usize, *from, *len)
+                                })
+                                .collect()
+                        };
+                        let ours = crate::motor::vulkan();
+                        if ours {
+                            crate::motor::copy_regions(list, &mut regions());
+                        }
+                        let vulkan = ours
+                            || (title.is_none() && fills.len() >= VK_COPIES_LEAST)
+                                .then(|| host().and_then(vk_copies))
+                                .flatten()
+                                .is_some_and(|copies| copies.record(list, &mut regions()));
                         for (chunk, at, shadow, from, len) in fills {
                             if !vulkan {
                                 list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
@@ -10835,33 +10880,49 @@ impl Host {
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
         // so it never writes into unmapped or still-in-flight aliased tiles.
-        if !up.is_empty() && (batch.contains(CopyClass::Object) || batch.contains(CopyClass::Taken)) {
+        let copies: Vec<_> = up
+            .iter()
+            .map(|send| CopyUp {
+                class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                to: &send.copy.buffer,
+                from: &send.upload,
+                offset: send.offset,
+                at: send.dst_at,
+                len: send.len,
+            })
+            .collect();
+        let upload = |i: usize| copies[i].upload();
+        // (Where the alias pool's copies share tiles, two buffers can be the
+        // same bytes: every drain keeps a list of its own there.)
+        let disjoint = disjoint_copies() && !crate::cardmem::share_pool();
+        if !up.is_empty()
+            && if disjoint {
+                crate::poolheap::due() || batch.heap.meets(copies.len(), upload)
+            } else {
+                batch.contains(CopyClass::Object) || batch.contains(CopyClass::Taken)
+            }
+        {
             batch.flush(self, number);
         }
         crate::poolheap::send(self);
         if !up.is_empty() {
-            let copies: Vec<_> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: send.dst_at,
-                    len: send.len,
-                })
-                .collect();
             batch.record(self, &copies, true);
+            if disjoint {
+                batch.heap.add(copies.len(), upload);
+            }
+            drop(copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
+            let mut copies = Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
                     retire(send.upload);
                 }
-                retire(send.copy);
+                copies.push(send.copy);
             }
+            retire(copies);
         }
         self.readback_up_send(number, owned, coalesce);
     }
@@ -12909,6 +12970,8 @@ impl Host {
                             if entry == INFLIGHT_NONE {
                                 return false;
                             }
+                            let held = entry.wrapping_sub(plan.inflight_landed).saturating_add(1);
+                            INFLIGHT_PEAK.fetch_max(held, Ordering::Relaxed);
                             if !inflight_gets_slot(entry, plan.inflight_landed, slots) {
                                 INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
                                 return false;
@@ -15213,12 +15276,17 @@ impl HostList {
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
-        self.deferred().at_close.run(true);
+        {
+            let _timed = crate::dentro::time(crate::dentro::T::LFills);
+            self.deferred().at_close.run(true);
+        }
         // After everything else the list records.
+        let _timed = crate::dentro::time(crate::dentro::T::LBack);
         self.own_back();
     }
 
     fn close_native(&self) {
+        let _timed = crate::dentro::time(crate::dentro::T::LNative);
         self.record_close();
         self.close_inline();
     }
@@ -15315,6 +15383,7 @@ impl HostList {
         if side == LEASE_LIST {
             self.finish_pending_close();
         }
+        let _timed = crate::dentro::time(crate::dentro::T::LOpen);
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
@@ -15690,9 +15759,19 @@ impl HostList {
         // (A texture the list names first has no draw of the list that
         // made it readable.)
         if write && before != 0 {
-            self.texture_writes.fetch_add(1, Ordering::Relaxed);
+            let n = self.texture_writes.load(Ordering::Relaxed);
+            self.textures_wrote[n as usize % TEXTURES_WROTE].store(copy_ptr, Ordering::Relaxed);
+            self.texture_writes.fetch_add(1, Ordering::Release);
         }
         true
+    }
+
+    /// The host copies (`Arc::as_ptr`) of the writes [`HostList::texture_writes`]
+    /// counted in `(after, upto]`; none if some are not noted any more.
+    pub(crate) fn textures_written(&self, after: u64, upto: u64) -> Option<impl Iterator<Item = usize> + '_> {
+        let now = self.texture_writes.load(Ordering::Acquire);
+        (after <= upto && upto <= now && now - after <= TEXTURES_WROTE as u64)
+            .then(|| (after..upto).map(|n| self.textures_wrote[n as usize % TEXTURES_WROTE].load(Ordering::Relaxed)))
     }
 
     /// How often a texture the list names went from another use to one
@@ -15768,8 +15847,8 @@ impl HostList {
             return;
         }
         self.record.session().entries(|entries| {
-            for (copy, sub, layout) in entries.iter() {
-                copy.stated(*sub, *layout);
+            for run in entries.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                run[0].0.stated(run.iter().map(|(_, sub, layout)| (*sub, *layout)));
             }
         });
     }
@@ -17087,7 +17166,7 @@ impl HostList {
                 clean_gap = TakenGap::default();
                 copies.stop();
             }
-            let _timed = crate::submitzones::step(match step {
+            let _timed = crate::submitzones::list_step(|| match step {
                 Step::Copy(..) => 0,
                 Step::Fill(..) => 1,
                 Step::Refresh(..) => 2,
@@ -17382,23 +17461,20 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
-                    shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
-                    exact: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    members: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    exact_members: Vec::new(),
-                });
-                self.refreshes.len() - 1
-            }
-        };
+        let next = self.refreshes.len();
+        let at = *self.index.entry(key).or_insert(next);
+        if at == next {
+            self.refreshes.push(Gathered {
+                shadow: shadow.clone(),
+                from: usize::MAX,
+                to: 0,
+                exact: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                members: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                exact_members: Vec::new(),
+            });
+        }
         &mut self.refreshes[at]
     }
 
@@ -18913,11 +18989,15 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; memory: \
+                 fetch-in-flight slots, the most in use so far {peak} of {slots}",
                 making = crate::pipeline::making(),
+                peak = INFLIGHT_PEAK.load(Ordering::Relaxed),
+                slots = inflight_slots(INFLIGHT_FETCH_BYTES),
             );
             crate::submitzones::report();
             crate::cardzones::report();
+            crate::dentro::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

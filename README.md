@@ -43,7 +43,7 @@ Hoje ele é feito para um jogo só, o GTA VI: parte das correções usa endereç
 ### Simplicidade
 - Lançador nativo em Rust, com cerca de 6 MB, no lugar da interface web: perfil Series S ou X, Jogar, Preparar shaders e poucas opções.
 - Fora do código: DLSS, FSR, XeSS, Reflex, nitidez, menus e atalhos antigos. São mais de 45 mil linhas a menos.
-- Medidor MangoHud (Shift direito + F12) e aviso quando o Resizable BAR está desligado.
+- Medidor MangoHud opcional, só carregado quando ligado (Shift direito + F12), e aviso quando o Resizable BAR está desligado.
 
 ## Resultados
 

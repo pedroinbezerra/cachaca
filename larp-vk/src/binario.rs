@@ -168,10 +168,10 @@ impl Corrente {
 fn sem_dicionario(partes: Vec<Parte>) -> R<Vec<Parte>> {
     let e_dic = |p: &Parte| p.dados.starts_with(&zstd::DICIONARIO);
     let Some(d) = partes.iter().position(e_dic) else { return Ok(partes) };
-    let dic = &partes[d].dados;
+    let dic = zstd::dicionario(&partes[d].dados).ok_or("dicionário que não abre")?;
     partes.iter().filter(|p| !e_dic(p)).map(|p| {
         let (n, quadro) = p.dados.split_first_chunk::<4>().ok_or("parte curta")?;
-        let aberto = zstd::abre(quadro, dic).filter(|a| a.len() == u32::from_le_bytes(*n) as usize).ok_or("quadro que não abre")?;
+        let aberto = zstd::abre(quadro, &dic).filter(|a| a.len() == u32::from_le_bytes(*n) as usize).ok_or("quadro que não abre")?;
         Ok(Parte { chave: p.chave.clone(), dados: [&n[..], &zstd::embala(&aberto)].concat(), solto: true })
     }).collect()
 }

@@ -72,8 +72,26 @@ fn cabe((s, a): Ponta, qual: usize) -> Ponta {
 const fn s_grafico() -> S {
     s(&[S::DRAW_INDIRECT, S::INDEX_INPUT, S::VERTEX_ATTRIBUTE_INPUT, S::PRE_RASTERIZATION_SHADERS, S::FRAGMENT_SHADER, S::COLOR_ATTACHMENT_OUTPUT, FUNDO])
 }
-fn junta<T: Copy>(tabela: &[(u32, T)], bits: u32, soma: impl Fn(T, T) -> T, zero: T) -> T {
-    tabela.iter().filter(|x| bits & x.0 != 0).fold(zero, |r, x| soma(r, x.1))
+/// Cada tabela, por bit: todas as entradas são de um bit só.
+const fn por_bit<T: Copy>(t: &[(u32, T)], zero: T) -> [T; 32] {
+    let (mut r, mut i) = ([zero; 32], 0);
+    while i < t.len() {
+        assert!(t[i].0.is_power_of_two());
+        r[t[i].0.trailing_zeros() as usize] = t[i].1;
+        i += 1;
+    }
+    r
+}
+static ESTADO_DO_BIT: [Ponta; 32] = por_bit(&ESTADOS, (S::NONE, A::NONE));
+static ESTAGIO_DO_BIT: [S; 32] = por_bit(&ESTAGIOS, S::NONE);
+static ACESSO_DO_BIT: [A; 32] = por_bit(&ACESSOS, A::NONE);
+fn junta<T: Copy>(tabela: &[T; 32], mut bits: u32, soma: impl Fn(T, T) -> T, zero: T) -> T {
+    let mut r = zero;
+    while bits != 0 {
+        r = soma(r, tabela[bits.trailing_zeros() as usize]);
+        bits &= bits - 1;
+    }
+    r
 }
 
 /// Os estados antigos. O comum aceita qualquer uso.
@@ -98,7 +116,7 @@ fn estado(e: u32, imagem: bool) -> Ponta {
     if e == 0 {
         return TUDO;
     }
-    let mut p = junta(&ESTADOS, e, |x: Ponta, y| (x.0 | y.0, x.1 | y.1), (S::NONE, A::NONE));
+    let mut p = junta(&ESTADO_DO_BIT, e, |x: Ponta, y| (x.0 | y.0, x.1 | y.1), (S::NONE, A::NONE));
     if imagem {
         p = (p.0 & !RAIOS, p.1 & !RAIOS_RW);
     }
@@ -146,11 +164,11 @@ const PARTIDA: u32 = 0x8000_0000;
 const SEM_ACESSO: u32 = 0x8000_0000;
 fn ponta(sinc: u32, acesso: u32) -> Ponta {
     // A segunda metade de uma espera partida não diz quem espera: todos.
-    let s = if sinc & PARTIDA != 0 { S::ALL_COMMANDS } else { junta(&ESTAGIOS, sinc, |x, y| x | y, S::NONE) };
+    let s = if sinc & PARTIDA != 0 { S::ALL_COMMANDS } else { junta(&ESTAGIO_DO_BIT, sinc, |x, y| x | y, S::NONE) };
     let a = match acesso {
         0 => TUDO.1,
         SEM_ACESSO => A::NONE,
-        _ => junta(&ACESSOS, acesso, |x, y| x | y, A::NONE),
+        _ => junta(&ACESSO_DO_BIT, acesso, |x, y| x | y, A::NONE),
     };
     (s, a)
 }

@@ -43,6 +43,9 @@ pub(crate) fn module() -> HleModule {
     let mut export = hle_export!(Sleep);
     if workers::timing_enabled() {
         export.address = timed_Sleep as *const () as usize;
+    } else if !larp_gpu::cardzones::times() {
+        // Nothing to time: the system's own, with nothing of ours between.
+        export.address = windows_sys::Win32::System::Threading::Sleep as *const () as usize;
     }
     HleModule {
         name: "waits",

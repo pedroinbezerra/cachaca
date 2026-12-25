@@ -36,7 +36,8 @@
 //! empty for the next buffers (uploads keep a bounded burst reserve): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary. When memory use
 //! reaches the target on a tight-budget card, the sweep can release each
-//! idle card spare. Past the budget, it shortens the wait on any card.
+//! idle card spare. Past the budget, it shortens the wait on any card. With
+//! memory to spare a card spare still goes after a minute unused.
 //! A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
@@ -68,6 +69,8 @@ const STEP: u64 = 64 << 10;
 const SPARE_IDLE_MS: u64 = 5_000;
 /// VGLALALA's vodka-rdna 9cd83d07: one sweep interval past the budget.
 const OVER_BUDGET_IDLE_MS: u64 = 1_000;
+/// Memory to spare: the card spare still goes after sitting unused this long.
+const LONG_IDLE_MS: u64 = 60_000;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
 /// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
@@ -429,7 +432,7 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
     match limit {
         0 => true,
         1 => !newest || since.is_none_or(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
-        _ => empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
+        _ => empty > 1 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
     }
 }
 
@@ -447,6 +450,8 @@ pub(crate) fn second() {
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
+    crate::mips::trim_pool(crate::host::now_ms());
+    crate::texevents::trim_spares(crate::host::now_ms());
     let pressure = limit < UPLOAD_LIMIT;
     if !pressure && !crate::perf_flags::upload_heap_retain() {
         return;
@@ -756,7 +761,7 @@ fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
     } else if tight && f.budget != 0 && f.used >= f.target() {
         Some(SPARE_IDLE_MS)
     } else {
-        None
+        Some(LONG_IDLE_MS)
     }
 }
 
@@ -766,7 +771,8 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
     empty && growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
-/// Releases cold, fully empty DEFAULT heaps under local memory pressure.
+/// Releases cold, fully empty DEFAULT heaps: soon under local memory
+/// pressure, after [`LONG_IDLE_MS`] without it.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
@@ -781,10 +787,11 @@ pub(crate) fn trim_idle_card_spare() {
             .and_then(Option::take);
         (kind, spare)
     });
-    // This sweep only runs at or above target. Reclaim before returning,
-    // even if the next memory sample would allow deferral again.
-    for (kind, spare) in released {
-        release(kind, spare);
+    // At or above target this releases before returning; below it the driver's
+    // destruction goes to the reaper thread ([`retire_heaps`]).
+    let released: Vec<_> = released.into_iter().filter_map(|(kind, spare)| Some((kind, spare?))).collect();
+    if !released.is_empty() {
+        retire_heaps(released);
     }
 }
 
@@ -937,7 +944,8 @@ mod tests {
     fn upload_bursts_hold_spares_only_while_useful() {
         assert!(!trim_upload(3, Some(20), UPLOAD_IDLE_MS + 19, UPLOAD_LIMIT, false));
         assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
-        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        assert!(trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        assert!(!trim_upload(1, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
         assert!(trim_upload(1, Some(20), 20, 0, true));
         assert!(trim_upload(2, Some(20), 20, 1, false));
         assert!(!trim_upload(2, Some(20), 20, 1, true));
@@ -997,16 +1005,17 @@ mod tests {
 
     #[test]
     fn only_over_budget_cards_use_the_short_spare_timeout() {
+        // Without pressure the spare still goes, after a long wait.
         use crate::cardmem::Figures;
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
-            let normal = tight.then_some(SPARE_IDLE_MS);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
+            let normal = Some(if tight { SPARE_IDLE_MS } else { LONG_IDLE_MS });
+            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), Some(LONG_IDLE_MS));
             assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
             assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
             assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
         }
-        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), Some(LONG_IDLE_MS));
     }
 
     #[test]
@@ -1014,7 +1023,7 @@ mod tests {
         for kind in ALL_KINDS {
             assert_eq!(CARD_KINDS.contains(&kind), kind.on_card());
         }
-        for idle in [SPARE_IDLE_MS, OVER_BUDGET_IDLE_MS] {
+        for idle in [SPARE_IDLE_MS, OVER_BUDGET_IDLE_MS, LONG_IDLE_MS] {
             let cold = 1_000 + idle;
             let trim = |growth, empty, since, now| trim_card_spare(growth, empty, since, now, idle);
             assert!(!trim(Growth::Ready, true, None, 20_000));

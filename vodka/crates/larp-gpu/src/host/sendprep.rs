@@ -444,9 +444,9 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
             summaries: Vec::new(),
         };
     }
-    let hosts: smallvec::SmallVec<[_; 8]> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    let hosts: smallvec::SmallVec<[_; 8]> = lists.iter().map(|&l| crate::list::host_lists_and_sync(l)).collect();
     let counts = if mode() == REPORT {
-        hosts.iter().map(|parts| parts.len()).collect()
+        hosts.iter().map(|(parts, _)| parts.len()).collect()
     } else {
         Vec::new()
     };
@@ -460,11 +460,11 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         summaries.resize_with(lists.len(), Summary::default);
     }
     let sums = &mut summaries[..lists.len()];
-    for ((&list, hosts), summary) in lists.iter().zip(hosts).zip(sums.iter_mut()) {
+    for ((hosts, setup_sync), summary) in hosts.into_iter().zip(sums.iter_mut()) {
         summarize(summary, &hosts, Some((written, by_copy)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
+        summary.run |= setup_sync;
     }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.

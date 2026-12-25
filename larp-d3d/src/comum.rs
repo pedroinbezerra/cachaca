@@ -2,7 +2,7 @@
 //! guarda um destes; a outra metade chega nele por `dentro`.
 use ash::vk;
 use larp_vk::{Base, fila::{Cerca, Fila}, imagem::Imagem, memoria::{Memoria, Pedaco}, raiz::Raiz};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// O dispositivo único do processo.
@@ -67,7 +67,7 @@ pub struct HeapVisivel {
 }
 
 pub struct Assinatura {
-    pub raiz: Arc<Raiz>,
+    pub raiz: &'static Raiz,
     pub layout: vk::PipelineLayout,
 }
 pub struct Pipeline {

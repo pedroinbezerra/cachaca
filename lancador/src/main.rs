@@ -17,6 +17,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::OnceLock;
 
 /// Nome usado quando o pacote não traz MicrosoftGame.Config.
 const GAME_EXE: &str = "game_scarlett_master.exe";
@@ -41,7 +42,7 @@ console = series-s
 skip_intro = true
 
 # Medidor de desempenho (MangoHud): FPS, CPU, GPU, VRAM, RAM e gráfico de estabilidade.
-# Shift direito + F12 mostra ou esconde durante o jogo; aqui é só se ele já começa visível.
+# Só é carregado quando ligado aqui; aí, Shift direito + F12 mostra ou esconde durante o jogo.
 medidor = false
 
 # Gerador de quadros: mostra um quadro feito pela placa entre dois do jogo.
@@ -195,6 +196,31 @@ pub(crate) fn rebar_on() -> Option<bool> {
         }
     }
     largest.map(|size| size > 1 << 30)
+}
+
+/// VRAM da maior placa, em MB. `None` quando não dá para saber (Intel).
+fn vram_mb() -> Option<u64> {
+    // AMD: o próprio driver diz.
+    let amd = fs::read_dir("/sys/class/drm").ok().into_iter().flatten().flatten()
+        .filter_map(|c| fs::read_to_string(c.path().join("device/mem_info_vram_total")).ok()?.trim().parse::<u64>().ok())
+        .map(|b| b >> 20)
+        .max();
+    let nvidia = || {
+        let out = Command::new("nvidia-smi").args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u64>().ok()).max()
+    };
+    let nvidia = Path::new("/proc/driver/nvidia").exists().then(nvidia).flatten();
+    amd.max(nvidia)
+}
+
+/// Imagens dividindo memória economizam uns 600 MB, mas deixam manchas pretas
+/// piscando. Só vale a troca em placas com menos de 8 GB, onde o jogo talvez nem
+/// coubesse. O modo em ladrilhos, o que mais economiza, só foi testado em NVIDIA.
+fn divisao_de_imagens(vram_mb: Option<u64>, nvidia: bool) -> [(&'static str, String); 2] {
+    // Uma placa de 8 GB mostra um pouco menos que 8192 MB.
+    let pequena = vram_mb.is_some_and(|mb| mb < 7600);
+    let liga = |sim: bool| if sim { "1" } else { "0" }.to_string();
+    [("LARP_ALIAS_SHARE", liga(pequena)), ("LARP_ALIAS_TILED", liga(pequena && nvidia))]
 }
 
 fn threads() -> String {
@@ -491,15 +517,16 @@ fn win(p: &Path) -> String {
 /// cada outro aplicativo na CPU quando ela está disputada, e nada dele no swap.
 /// Um escopo do systemd do próprio usuário, sem senha; some quando o jogo fecha.
 /// `None` se este sistema não oferece isso: o jogo abre do jeito comum.
-fn com_prioridade() -> Option<Command> {
+pub(crate) fn com_prioridade() -> Option<Command> {
     let run = find_in_path("systemd-run")?;
     let escopo = || {
         let mut cmd = Command::new(&run);
         cmd.args(["--user", "--scope", "--quiet", "--collect", "-p", "CPUWeight=1000", "-p", "MemorySwapMax=0", "--"]);
         cmd
     };
-    let ok = escopo().arg("true").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    ok.then(escopo)
+    // Uma vez só: a janela já pergunta ao abrir, e Jogar não espera.
+    static ACEITA: OnceLock<bool> = OnceLock::new();
+    ACEITA.get_or_init(|| escopo().arg("true").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())).then(escopo)
 }
 
 /// O ambiente do umu (steamrt*) já foi baixado por inteiro.
@@ -570,6 +597,8 @@ fn build_command(c: &Config, game: &Path, runtime_exe: &Path, mode: &Mode) -> Re
         ("WINEPREFIX", c.prefix.display().to_string()),
         ("STEAM_COMPAT_INSTALL_PATH", c.runtime.display().to_string()),
         ("WINEDLLOVERRIDES", overrides),
+        // Ajudante do Proton para janelas de lançadores no controle: gasta CPU o jogo todo.
+        ("PROTON_USE_XALIA", "0".into()),
         ("VKD3D_CONFIG", "pipeline_library_app_cache".into()),
         // Cache de shaders do driver grande o bastante para todos os pipelines do jogo
         // (o padrão, ~1 GB, descarta boa parte do que a preparação compila).
@@ -583,6 +612,8 @@ fn build_command(c: &Config, game: &Path, runtime_exe: &Path, mode: &Mode) -> Re
         // padrão) apaga os shaders daqui ao limpar os dele.
         ("MESA_SHADER_CACHE_DIR", driver_cache.display().to_string()),
     ];
+    env.extend(AJUSTES.iter().map(|(k, v)| (*k, v.to_string())));
+    env.extend(divisao_de_imagens(vram_mb(), Path::new("/proc/driver/nvidia").exists()));
     // O umu consulta o servidor da Steam a cada abertura e, se ele não responde,
     // segura o jogo por meio minuto. Com o ambiente já instalado, uma tentativa
     // curta basta; na primeira vez ele precisa baixar e fica como é.
@@ -591,14 +622,12 @@ fn build_command(c: &Config, game: &Path, runtime_exe: &Path, mode: &Mode) -> Re
         env.push(("UMU_HTTP_RETRIES", "0".into()));
         env.push(("UMU_HTTP_TIMEOUT", "2".into()));
     }
-    // O medidor fica sempre carregado ao jogar (se instalado), para o atalho funcionar;
-    // `medidor` só decide se ele começa visível.
+    // Desligado, o medidor nem é carregado no jogo.
     // Só a NVIDIA tem uma segunda fila gráfica, de que ele precisa junto do gerador.
     let cabe = !c.gerador || Path::new("/proc/driver/nvidia").exists();
-    if matches!(mode, Mode::Play) && medidor_disponivel() && cabe {
-        let config = if c.medidor { MEDIDOR.to_string() } else { format!("{MEDIDOR},no_display") };
+    if matches!(mode, Mode::Play) && c.medidor && medidor_disponivel() && cabe {
         env.push(("MANGOHUD", "1".into()));
-        env.push(("MANGOHUD_CONFIG", config));
+        env.push(("MANGOHUD_CONFIG", MEDIDOR.to_string()));
     }
     if matches!(mode, Mode::Play) && c.gerador {
         env.push(("VODKA_QUADROS", "1".into()));
@@ -663,9 +692,42 @@ fn find_proton() -> Result<PathBuf, String> {
         .ok_or_else(|| "GE-Proton não encontrado; instale um ou preencha proton na configuração".into())
 }
 
+/// O que as medições aprovaram. Uma linha igual em `[env]` na configuração vale mais.
+const AJUSTES: &[(&str, &str)] = &[
+    // Motor próprio, direto em Vulkan, e envio de dados sem fila de cópia
+    ("VODKA_MOTOR", "vulkan"),
+    ("LARP_HEAP_SCATTER", "1"),
+    ("VODKA_ENVIO_VRAM", "1"),
+    ("VODKA_SCOPED_BARRIERS", "1"),
+    ("LARP_OBJECT_DIRECT", "1"),
+    // Menos VRAM: ray tracing só com o que usa, texturas compactadas
+    ("LARP_RT_POSITIONS_MB", "192"),
+    ("VODKA_RAIOS_SOB_DEMANDA", "1"),
+    ("LARP_COMPACT_TEXTURES", "always"),
+    ("LARP_TEX_BLOCK_MB", "64"),
+    // No Proton o cache do driver não fica dentro do jogo: nada a procurar.
+    ("LARP_DRIVER_CACHE_TRIM", "0"),
+    // Menos espera entre o processador e a placa: cópias que não se tocam sem espera no meio, leitura fora da
+    // tranca, preparo no mesmo envio das listas e a textura inteira num comando.
+    ("VODKA_COPIA_DISJUNTA", "1"),
+    ("VODKA_LE_FORA", "1"),
+    ("VODKA_PREPARO_JUNTO", "1"),
+    ("VODKA_TEXTURA_JUNTA", "1"),
+];
+
 #[cfg(test)]
 mod tests {
-    use super::{frame_rate, with_frame_rate};
+    use super::{divisao_de_imagens, frame_rate, with_frame_rate};
+
+    #[test]
+    fn imagens_so_dividem_memoria_abaixo_de_8_gb() {
+        let v = |mb, nvidia| divisao_de_imagens(mb, nvidia).map(|(_, v)| v);
+        for mb in [Some(16311), Some(12282), Some(8188), Some(8151), None] {
+            assert_eq!(v(mb, true), ["0", "0"], "{mb:?}");
+        }
+        assert_eq!(v(Some(6144), true), ["1", "1"]);
+        assert_eq!(v(Some(6128), false), ["1", "0"]);
+    }
 
     #[test]
     fn limite_troca_so_a_propria_linha() {

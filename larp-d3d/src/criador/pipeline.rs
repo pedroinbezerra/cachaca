@@ -170,6 +170,26 @@ fn escreve_binario(v: &mut Vec<u8>, g: &Guardado) {
         }
     }
 }
+/// O deflate cru que `escreve_binario` grava. `None`: cortado ou estragado.
+fn infla(dados: &[u8]) -> Option<Vec<u8>> {
+    let mut z = zlib_rs::Inflate::new(false, 15);
+    let mut v = vec![0; dados.len().saturating_mul(4).max(4096)];
+    loop {
+        let (lidos, feitos) = (z.total_in() as usize, z.total_out() as usize);
+        // Não coube: o dobro, e continua de onde parou.
+        if feitos == v.len() {
+            v.resize(v.len() * 2, 0);
+        }
+        match z.decompress(&dados[lidos..], &mut v[feitos..], zlib_rs::InflateFlush::NoFlush).ok()? {
+            zlib_rs::Status::StreamEnd => {
+                v.truncate(z.total_out() as usize);
+                return Some(v);
+            }
+            _ if z.total_in() as usize == lidos && z.total_out() as usize == feitos => return None,
+            _ => {}
+        }
+    }
+}
 fn le_binario(mut b: &[u8]) -> Option<Guardado> {
     fn bytes<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
         let (r, resto) = b.split_at_checked(n)?;
@@ -189,7 +209,7 @@ fn le_binario(mut b: &[u8]) -> Option<Guardado> {
         let chave = bytes(&mut b, n)?.to_vec();
         let n = numero(&mut b)? as usize;
         let dados = bytes(&mut b, n)?;
-        let dados = if solto { miniz_oxide::inflate::decompress_to_vec(dados).ok()? } else { dados.to_vec() };
+        let dados = if solto { infla(dados)? } else { dados.to_vec() };
         g.binario.push(Parte { chave, dados, solto });
     }
     (!g.estagios.is_empty() && !g.binario.is_empty()).then_some(g)

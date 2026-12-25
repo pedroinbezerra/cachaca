@@ -176,7 +176,7 @@ fn release_refs(refs: impl IntoIterator<Item = usize>) {
 
 static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
 
-#[allow(dead_code)] // Available to the host's telemetry.
+#[cfg(test)]
 pub(crate) fn empty_lists_elided() -> u64 {
     EMPTY_LISTS_ELIDED.load(Relaxed)
 }
@@ -428,7 +428,9 @@ impl Front {
             recording.mark_empty_done();
             give_back_to([std::mem::take(&mut self.words)], &WORDS);
             self.clear_refs();
-            EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+            if cfg!(test) {
+                EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+            }
             return;
         }
         // Zero arguments. Hand over once, without taking a replacement buffer.
@@ -1246,10 +1248,10 @@ fn boost_owner(rec: &Recording, blocked: bool) {
     }
 }
 
+/// One wake per job: `wake_count` is already capped at the idle workers, and
+/// the others would only find the queue empty.
 fn wake_workers(wake_count: usize) {
-    if wake_count > 1 {
-        WORK.notify_all();
-    } else if wake_count == 1 {
+    for _ in 0..wake_count {
         WORK.notify_one();
     }
 }
@@ -1615,6 +1617,7 @@ impl Recording {
                         // background work at a chunk boundary. Keep scheduled
                         // set and never surrender a recording with a waiter.
                         if let Some(active) = active.as_deref_mut()
+                            && legacy_stream_shed()
                             && !wake && inner.has_pending() && !self.required.load(Acquire)
                             && self.waiters.load(Acquire) == 0 && SUBMITTING.load(Acquire) == 0
                         {
@@ -1708,7 +1711,9 @@ impl Recording {
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
             let slowed = crate::alternar::translation_begins();
+            let timed = crate::dentro::time(crate::dentro::T::Translate);
             let (calls, closed) = translate(back, &chunk, self);
+            drop(timed);
             crate::alternar::translated(slowed);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
@@ -1840,7 +1845,7 @@ fn start() {
                     let mut tried_restore = false;
                     loop {
                         let submitting = SUBMITTING.load(Acquire) != 0;
-                        let capped = !ready.queue.is_empty() && !submitting
+                        let capped = legacy_stream_shed() && !ready.queue.is_empty() && !submitting
                             && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
                         if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
                             // Admissions are serialized by READY. Count calm work too so a
@@ -2988,6 +2993,7 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
     // this translator. The borrow ends with each run of calls, before a call
     // that takes the list itself and so makes its own.
     while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
+        let _timed = crate::dentro::time(crate::dentro::T::Calls);
         closed |= translate_call(list, op, w, recording);
     }
     (progress.calls, closed)
@@ -3083,6 +3089,7 @@ fn translate_run<'a>(
             }
             plain_op::DRAW_INDEXED => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
+                let _timed = crate::dentro::time(crate::dentro::T::Draw);
                 counts.draws += 1;
                 let (indices, instances, first, base, first_instance) = (
                     word(w, 0) as u32,
@@ -3097,6 +3104,7 @@ fn translate_run<'a>(
             }
             plain_op::DRAW => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
+                let _timed = crate::dentro::time(crate::dentro::T::Draw);
                 counts.draws += 1;
                 let (vertices, instances, first, first_instance) = (
                     word(w, 0) as u32,
@@ -3110,12 +3118,14 @@ fn translate_run<'a>(
             }
             plain_op::DISPATCH => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
+                let _timed = crate::dentro::time(crate::dentro::T::Dispatch);
                 counts.dispatches += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
                 super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, false));
             }
             plain_op::DISPATCH_X => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
+                let _timed = crate::dentro::time(crate::dentro::T::Dispatch);
                 counts.dispatches += 1;
                 let (x, y, z, flags) = (
                     word(w, 0) as u32,
@@ -3130,6 +3140,7 @@ fn translate_run<'a>(
             }
             plain_op::DISPATCH_MESH => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
+                let _timed = crate::dentro::time(crate::dentro::T::Draw);
                 counts.draws += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
                 if y * z != 1 {
@@ -3142,6 +3153,7 @@ fn translate_run<'a>(
             }
             plain_op::DISPATCH_MESH_X => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
+                let _timed = crate::dentro::time(crate::dentro::T::Draw);
                 counts.draws += 1;
                 let (x, indirect) = (word(w, 0) as u32, word(w, 2));
                 if indirect != 0 {
@@ -3153,6 +3165,7 @@ fn translate_run<'a>(
             }
             plain_op::EXECUTE_INDIRECT => {
                 counts.draws += 1;
+                let _timed = crate::dentro::time(crate::dentro::T::Indirect);
                 super::execute_indirect_back(
                     Some(&mut *back),
                     word(w, 0) as This,
@@ -3234,6 +3247,16 @@ fn translate_run<'a>(
 #[inline(never)]
 fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool {
     let n = w.first().map_or(0, |&n| n as usize);
+    use crate::dentro::T;
+    let _timed = crate::dentro::time(match op {
+        RESET => T::KReset,
+        CLOSE => T::KClose,
+        BARRIER | BARRIER_GROUPS => T::KBarrier,
+        CLEAR_RTV | CLEAR_DSV => T::KClear,
+        COPY_TEXTURE => T::KTexture,
+        plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64 => T::KWait,
+        _ => T::KRest,
+    });
     match op {
         RESET => {
             // (Only whether there is an allocator is looked at.)

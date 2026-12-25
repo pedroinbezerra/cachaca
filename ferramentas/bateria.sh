@@ -3,7 +3,7 @@
 D="$(cd "$(dirname "$0")" && pwd)"; T=$HOME/.cache/vodka-motor; R="$D/resultados.txt"; C=$T/data/7952987A/crashes.log
 M="$(stat -c '%s %Y' $T/rt/vodka.exe)"
 if [ "$(cat ~/.cache/vodka/preparado)" != "$M" ]; then
-  bash "$D/config.sh"; XDG_CONFIG_HOME=$T/xdg ~/.local/bin/lancador preparar > $T/prep.txt 2>&1 & L=$!; a=$(date +%s)
+  bash "$D/config.sh"; XDG_CONFIG_HOME=$T/xdg ${LANCADOR:-$HOME/.local/bin/lancador} preparar > $T/prep.txt 2>&1 & L=$!; a=$(date +%s)
   while [ "$(cat ~/.cache/vodka/preparado)" != "$M" ]; do sleep 1; kill -0 $L 2>/dev/null || { echo "LANCADOR FECHOU"; exit 1; }; [ $(( $(date +%s)-a )) -gt 500 ] && { echo "PREPARO LONGO"; kill $L; exit 1; }; done
   kill $L; echo "preparado em $(( $(date +%s)-a )) s"; sync
 fi

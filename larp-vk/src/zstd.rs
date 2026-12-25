@@ -330,6 +330,11 @@ fn bloco(b: &[u8], e: &mut Estado, dic: &[u8], v: &mut Vec<u8>) -> Option<()> {
             if dist == 0 || dist > v.len() + dic.len() {
                 return None;
             }
+            if copia <= dist && dist <= v.len() {
+                let de = v.len() - dist;
+                v.extend_from_within(de..de + copia);
+                continue;
+            }
             for _ in 0..copia {
                 let x = if dist <= v.len() { v[v.len() - dist] } else { dic[dic.len() - (dist - v.len())] };
                 v.push(x);
@@ -343,9 +348,14 @@ fn bloco(b: &[u8], e: &mut Estado, dic: &[u8], v: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// O conteúdo de um quadro, com o dicionário que ele pede; `None` se algo não
-/// bate.
-pub fn abre(b: &[u8], dic: &[u8]) -> Option<Vec<u8>> {
+/// Um dicionário com as tabelas já montadas, para abrir vários quadros.
+pub struct Dicionario<'a> {
+    e: Estado,
+    id: usize,
+    bytes: &'a [u8],
+}
+/// `None` se não for um dicionário; vazio, nenhum.
+pub fn dicionario(dic: &[u8]) -> Option<Dicionario<'_>> {
     let mut e = Estado { huffman: None, fse: [None, None, None], volta: [1, 4, 8] };
     let mut d = Frente(dic);
     let mut id = 0;
@@ -360,6 +370,13 @@ pub fn abre(b: &[u8], dic: &[u8]) -> Option<Vec<u8>> {
         }
         e.volta = [d.num(4)?, d.num(4)?, d.num(4)?];
     }
+    Some(Dicionario { e, id, bytes: d.0 })
+}
+
+/// O conteúdo de um quadro, com o dicionário que ele pede; `None` se algo não
+/// bate.
+pub fn abre(b: &[u8], dic: &Dicionario) -> Option<Vec<u8>> {
+    let (mut e, id) = (dic.e.clone(), dic.id);
     let mut f = Frente(b);
     if f.bytes(4)? != QUADRO {
         return None;
@@ -390,7 +407,7 @@ pub fn abre(b: &[u8], dic: &[u8]) -> Option<Vec<u8>> {
                 let x = f.num(1)? as u8;
                 v.resize(v.len() + n, x);
             }
-            2 => bloco(f.bytes(n)?, &mut e, d.0, &mut v)?,
+            2 => bloco(f.bytes(n)?, &mut e, dic.bytes, &mut v)?,
             _ => return None,
         }
         if c & 1 != 0 {
@@ -436,6 +453,7 @@ mod testes {
         a.extend(nomes.iter().map(|s| s.as_str()));
         roda(&a);
         let dic = std::fs::read(p.join("dic")).unwrap();
+        let (dic, nenhum) = (dicionario(&dic).unwrap(), dicionario(&[]).unwrap());
         let mut n = 0;
         for c in &casos {
             std::fs::write(p.join("x"), c).unwrap();
@@ -445,7 +463,7 @@ mod testes {
                     if com { a.extend(["-D", "dic"]); }
                     roda(&a);
                     let z = std::fs::read(p.join("x.zst")).unwrap();
-                    assert!(abre(&z, if com { &dic } else { &[] }).as_ref() == Some(c), "tamanho {} nível {nivel} dic {com}", c.len());
+                    assert!(abre(&z, if com { &dic } else { &nenhum }).as_ref() == Some(c), "tamanho {} nível {nivel} dic {com}", c.len());
                     // Cortado ou trocado: recusa, sem pânico.
                     let _ = abre(&z[..z.len() / 2], &dic);
                     let mut ruim = z.clone();
@@ -457,7 +475,7 @@ mod testes {
             }
             std::fs::write(p.join("y.zst"), embala(c)).unwrap();
             roda(&["-q", "-d", "-f", "y.zst", "-o", "y"]);
-            assert!(std::fs::read(p.join("y")).unwrap() == *c && abre(&embala(c), &[]).as_ref() == Some(c));
+            assert!(std::fs::read(p.join("y")).unwrap() == *c && abre(&embala(c), &nenhum).as_ref() == Some(c));
         }
         println!("{n} quadros iguais");
         std::fs::remove_dir_all(&p).unwrap();

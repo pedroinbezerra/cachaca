@@ -34,6 +34,27 @@ impl Cerca {
     }
 }
 
+/// Um lote de um envio: esperas, listas e sinais.
+pub type Lote<'a> = (&'a [(vk::Semaphore, u64)], &'a [vk::CommandBuffer], &'a [(vk::Semaphore, u64)]);
+
+/// Onde as estruturas de um lote ficam: na pilha, e num vetor só quando não cabem.
+struct Guardado {
+    esperas: [vk::SemaphoreSubmitInfo<'static>; 8],
+    sinais: [vk::SemaphoreSubmitInfo<'static>; 8],
+    listas: [vk::CommandBufferSubmitInfo<'static>; 16],
+    mais: (Vec<vk::SemaphoreSubmitInfo<'static>>, Vec<vk::SemaphoreSubmitInfo<'static>>, Vec<vk::CommandBufferSubmitInfo<'static>>),
+}
+
+fn junta<'a, D: Copy, T, const N: usize>(v: &[D], perto: &'a mut [T; N], longe: &'a mut Vec<T>, f: impl Fn(D) -> T) -> &'a [T] {
+    if v.len() <= N {
+        perto.iter_mut().zip(v).for_each(|(p, &x)| *p = f(x));
+        &perto[..v.len()]
+    } else {
+        longe.extend(v.iter().map(|&x| f(x)));
+        longe
+    }
+}
+
 pub struct Fila {
     pub fila: vk::Queue,
     pub familia: u32,
@@ -59,21 +80,28 @@ impl Fila {
     /// # Safety
     /// As listas estão fechadas e vivem até a placa terminar.
     pub unsafe fn envia(&self, b: &Base, espera: &[(vk::Semaphore, u64)], listas: &[vk::CommandBuffer], sinaliza: &[(vk::Semaphore, u64)]) -> R<()> {
-        let s = |v: &[(vk::Semaphore, u64)]| v.iter().map(|&(s, v)| vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect::<Vec<_>>();
-        let (e, z) = (s(espera), s(sinaliza));
-        let c: Vec<_> = listas.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();
-        let i = [vk::SubmitInfo2::default().wait_semaphore_infos(&e).command_buffer_infos(&c).signal_semaphore_infos(&z)];
+        // SAFETY: a de quem chama.
+        unsafe { self.envia_juntos(b, [(espera, listas, sinaliza)]) }
+    }
+    /// Vários lotes, na ordem, num só `vkQueueSubmit2`.
+    /// # Safety
+    /// Como `envia`.
+    pub unsafe fn envia_juntos<const K: usize>(&self, b: &Base, lotes: [Lote<'_>; K]) -> R<()> {
+        fn sinal((s, v): (vk::Semaphore, u64)) -> vk::SemaphoreSubmitInfo<'static> {
+            vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        }
+        let mut guardados: [Guardado; K] = std::array::from_fn(|_| Guardado { esperas: [Default::default(); 8], sinais: [Default::default(); 8], listas: [Default::default(); 16], mais: Default::default() });
+        let mut cada = guardados.iter_mut().zip(lotes);
+        let i: [vk::SubmitInfo2; K] = std::array::from_fn(|_| {
+            let (g, (espera, listas, sinaliza)) = cada.next().expect("um por lote");
+            let e = junta(espera, &mut g.esperas, &mut g.mais.0, sinal);
+            let z = junta(sinaliza, &mut g.sinais, &mut g.mais.1, sinal);
+            let c = junta(listas, &mut g.listas, &mut g.mais.2, |c| vk::CommandBufferSubmitInfo::default().command_buffer(c));
+            vk::SubmitInfo2::default().wait_semaphore_infos(e).command_buffer_infos(c).signal_semaphore_infos(z)
+        });
         let _t = self.tranca.lock().unwrap();
         // SAFETY: a de quem chama; a fila é de uma thread por vez.
         Ok(unsafe { b.dev.queue_submit2(self.fila, &i, vk::Fence::null()) }.inspect_err(|_| b.relata())?)
-    }
-    /// Vários lotes num envio só, na ordem.
-    /// # Safety
-    /// Como `envia`, com tudo o que os lotes apontam vivo.
-    pub unsafe fn envia_lotes(&self, b: &Base, lotes: &[vk::SubmitInfo2]) -> R<()> {
-        let _t = self.tranca.lock().unwrap();
-        // SAFETY: a de quem chama; a fila é de uma thread por vez.
-        Ok(unsafe { b.dev.queue_submit2(self.fila, lotes, vk::Fence::null()) }.inspect_err(|_| b.relata())?)
     }
     /// Roda `f` com a fila parada e sem ninguém mais enviando.
     pub fn parada<T>(&self, b: &Base, f: impl FnOnce() -> T) -> T {

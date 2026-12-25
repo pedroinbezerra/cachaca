@@ -96,6 +96,7 @@ pub struct Base {
     pub repete_instancia: bool,
     /// Blocos de constantes como descritores na própria lista (só NVIDIA).
     pub empurra: Option<khr::push_descriptor::Device>,
+    pub medidas: imagem::Medidas,
     pub(crate) diag: Option<falha::Diag>,
     pub(crate) binario: Option<binario::Funcoes>,
 }
@@ -257,7 +258,7 @@ impl Base {
                 ext_db.get_descriptor_set_layout_size(conjuntos[1]) / u64::from(samplers),
             ];
             let mem = inst.get_physical_device_memory_properties(fis);
-            Ok(Base { fila_extra, fila_medidor, raios: khr::acceleration_structure::Device::new(&inst, &dev), malha: ext::mesh_shader::Device::new(&inst, &dev), relogio: extra[1].then(|| ext::calibrated_timestamps::Device::new(&inst, &dev)), brilho: extra[2].then(|| ext::hdr_metadata::Device::new(&inst, &dev)), copia_fundo: extra[3], menor_mip: extra[7], repete_instancia: extra[8], empurra: empurra.then(|| khr::push_descriptor::Device::new(&inst, &dev)), diag: falha::pasta().map(|_| falha::Diag { marca: ash::nv::device_diagnostic_checkpoints::Device::new(&inst, &dev), falha: ext::device_fault::Device::new(&inst, &dev) }), binario: if extra[6] { binario::Funcoes::carrega(&inst, &dev) } else { None }, familias, filas: [fila(0), fila(1), fila(2)], db: ext_db, mem, tamanhos, conjuntos, passo, entry, inst, fis, dev })
+            Ok(Base { medidas: Default::default(), fila_extra, fila_medidor, raios: khr::acceleration_structure::Device::new(&inst, &dev), malha: ext::mesh_shader::Device::new(&inst, &dev), relogio: extra[1].then(|| ext::calibrated_timestamps::Device::new(&inst, &dev)), brilho: extra[2].then(|| ext::hdr_metadata::Device::new(&inst, &dev)), copia_fundo: extra[3], menor_mip: extra[7], repete_instancia: extra[8], empurra: empurra.then(|| khr::push_descriptor::Device::new(&inst, &dev)), diag: falha::pasta().map(|_| falha::Diag { marca: ash::nv::device_diagnostic_checkpoints::Device::new(&inst, &dev), falha: ext::device_fault::Device::new(&inst, &dev) }), binario: if extra[6] { binario::Funcoes::carrega(&inst, &dev) } else { None }, familias, filas: [fila(0), fila(1), fila(2)], db: ext_db, mem, tamanhos, conjuntos, passo, entry, inst, fis, dev })
         }
     }
 

@@ -154,7 +154,7 @@ fn map_dll(
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    let prepared = prepare(original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
@@ -184,8 +184,26 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
+/// Whether the file at `path` holds exactly `bytes`, read a piece at a time.
+fn holds(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut read = vec![0; bytes.len().min(1 << 20)];
+    for part in bytes.chunks(1 << 20) {
+        let read = &mut read[..part.len()];
+        file.read_exact(read)?;
+        if read != part {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if holds(path, bytes).unwrap_or(false) {
         return Ok(());
     }
     let tmp = path.with_extension("tmp");

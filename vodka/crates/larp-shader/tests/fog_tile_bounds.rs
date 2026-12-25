@@ -3,7 +3,7 @@
 //! group reserve a tile-list slot. The rule's decoded bounds guard is run on a
 //! synthetic fog dispatch.
 //!
-//! Here, not in `src/`: `emit/by_hash.rs` is among `larp_shader::sources`, and
+//! Here, not in `src/`: `emit/by_hash.rs` is among the translator's sources, and
 //! a test added to it would change the key of every kept translation.
 
 use larp_shader::gfx10::{self, Fields, Operand};

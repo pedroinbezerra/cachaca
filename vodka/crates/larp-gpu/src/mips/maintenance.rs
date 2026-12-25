@@ -245,8 +245,8 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
         guard = caller.acquire_read(lock)?;
     }
     let m = guard.as_ref()?;
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked = HashSet::new();
+    let mut groups: FastMap<*const Hosted, Group> = FastMap::default();
+    let mut blocked = crate::host::FastSet::default();
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else {
             continue;

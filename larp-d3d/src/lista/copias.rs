@@ -80,6 +80,18 @@ pub fn de_buffer(l: &mut Lista, para: &Recurso, em: u64, de: &Recurso, ini: u64,
     }
 }
 
+/// Cópias seguidas entre os mesmos dois buffers, num comando só. Nenhuma pode
+/// escrever o que outra lê ou escreve.
+pub fn regioes(l: &mut Lista, para: &Recurso, de: &Recurso, r: &[vk::BufferCopy]) {
+    if let (Corpo::Buffer { buffer: p, .. }, Corpo::Buffer { buffer: d, .. }) = (&para.corpo, &de.corpo)
+        && !r.is_empty()
+    {
+        let (v, c) = l.crua();
+        // SAFETY: buffers vivos, e as faixas são as do jogo.
+        unsafe { v.cmd_copy_buffer(c, *d, *p, r) };
+    }
+}
+
 /// # Safety
 /// Os lugares são válidos e os recursos vivem.
 pub unsafe fn regiao(l: &mut Lista, para: &D3D12_TEXTURE_COPY_LOCATION, em: [u32; 3], de: &D3D12_TEXTURE_COPY_LOCATION, b: Option<&D3D12_BOX>) {
@@ -141,8 +153,55 @@ fn combinam(p: &Um, d: &Um) -> bool {
 /// O buffer e a imagem vivem; `ini` e `em` são os cantos de cada lado.
 #[allow(clippy::too_many_arguments)]
 unsafe fn entre(l: &mut Lista, sobe: bool, buffer: vk::Buffer, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ini: [u32; 3], u: Um, em: [u32; 3], n: [u32; 3]) {
+    let (mut r, mut k) = ([vk::BufferImageCopy::default(); 8], 0);
+    let mut grava = |r: &[vk::BufferImageCopy]| {
+        let (v, c) = l.crua();
+        // SAFETY: a de quem chama.
+        unsafe {
+            if sobe { v.cmd_copy_buffer_to_image(c, buffer, u.imagem, G, r) } else { v.cmd_copy_image_to_buffer(c, u.imagem, G, buffer, r) }
+        }
+    };
+    recorta(f, ini, &u, em, n, |x| {
+        r[k] = x;
+        k += 1;
+        if k == r.len() {
+            grava(&r);
+            k = 0;
+        }
+    });
+    if k != 0 {
+        grava(&r[..k]);
+    }
+}
+
+/// Subrecursos inteiros de uma textura, vindos de um buffer só, num comando.
+/// `false`, sem copiar nada: não são um buffer e uma imagem, ou um se repete.
+pub fn sobe(l: &mut Lista, para: &Recurso, de: &Recurso, lugares: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]) -> bool {
+    let Corpo::Buffer { buffer, .. } = &de.corpo else { return false };
+    if matches!(para.corpo, Corpo::Buffer { .. }) || lugares.iter().enumerate().any(|(i, x)| lugares[..i].iter().any(|y| x.0 == y.0)) {
+        return false;
+    }
+    let (mut r, mut imagem) = (Vec::with_capacity(lugares.len()), vk::Image::null());
+    for (qual, f) in lugares {
+        let u = Um::novo(para, *qual);
+        let (lf, lt) = (lado_da_pegada(f, &u), u.elemento().1);
+        let n = [f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth];
+        let n = if lf == lt { n } else { tres(|i| if i == 2 { n[i] } else { n[i].div_ceil(lf) * lt }) };
+        recorta(f, [0; 3], &u, [0; 3], n, |x| r.push(x));
+        imagem = u.imagem;
+    }
+    if !r.is_empty() {
+        let (v, c) = l.crua();
+        // SAFETY: o buffer e a imagem vivem, e nenhum subrecurso se repete.
+        unsafe { v.cmd_copy_buffer_to_image(c, *buffer, imagem, G, &r) };
+    }
+    true
+}
+
+/// As regiões de uma cópia entre um buffer e um subrecurso.
+fn recorta(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ini: [u32; 3], u: &Um, em: [u32; 3], n: [u32; 3], mut poe: impl FnMut(vk::BufferImageCopy)) {
     let (bytes, lado) = u.elemento();
-    let lf = lado_da_pegada(f, &u);
+    let lf = lado_da_pegada(f, u);
     let (passo, linhas) = (f.Footprint.RowPitch, f.Footprint.Height.div_ceil(lf));
     let n = tres(|i| n[i].min(u.tamanho[i].saturating_sub(em[i])));
     if n.contains(&0) {
@@ -152,23 +211,16 @@ unsafe fn entre(l: &mut Lista, sobe: bool, buffer: vk::Buffer, f: &D3D12_PLACED_
     let uma = |o: u64, largura: u32, altura: u32, em: [u32; 3], n: [u32; 3]| {
         vk::BufferImageCopy::default().buffer_offset(o).buffer_row_length(largura).buffer_image_height(altura).image_subresource(u.onde(1)).image_offset(canto(em)).image_extent(extensao(n))
     };
-    let (v, c) = l.crua();
-    // SAFETY: a de quem chama.
-    let grava = |r: &[vk::BufferImageCopy]| unsafe {
-        if sobe { v.cmd_copy_buffer_to_image(c, buffer, u.imagem, G, r) } else { v.cmd_copy_image_to_buffer(c, u.imagem, G, buffer, r) }
-    };
     if passo % bytes == 0 && passo / bytes * lado >= n[0] {
-        return grava(&[uma(base, passo / bytes * lado, linhas * lado, em, n)]);
+        return poe(uma(base, passo / bytes * lado, linhas * lado, em, n));
     }
     // O passo não é um número inteiro de elementos: linha por linha.
-    let mut r = Vec::new();
     for z in 0..n[2] {
         for y in 0..n[1].div_ceil(lado) {
             let o = base + (u64::from(z) * u64::from(linhas) + u64::from(y)) * u64::from(passo);
-            r.push(uma(o, 0, 0, [em[0], em[1] + y * lado, em[2] + z], [n[0], lado.min(n[1] - y * lado), 1]));
+            poe(uma(o, 0, 0, [em[0], em[1] + y * lado, em[2] + z], [n[0], lado.min(n[1] - y * lado), 1]));
         }
     }
-    grava(&r);
 }
 
 pub fn inteiro(l: &mut Lista, para: &Recurso, de: &Recurso) {

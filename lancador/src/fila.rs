@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NIVEL: i32 = -10;
 const PASSO: Duration = Duration::from_secs(1);
+/// Voltas entre duas leituras dos nomes das threads, que quase não mudam.
+const VARREDURA: u32 = 5;
 /// Tempo de cada lado da comparação. O rtkit aceita 25 pedidos a cada 20 s.
 const TROCA: Duration = Duration::from_secs(12);
 /// Mais que isso num jogo só seria engano; sobra margem no limite do rtkit.
@@ -93,25 +95,31 @@ pub(crate) fn vigia(prefixo: &Path, alternar: bool, registro: &Path, fim: impl F
     let mut ligado = true;
     let mut desde = Instant::now();
     let mut recusadas = HashSet::new();
+    let mut alvos: Vec<(u32, u32)> = Vec::new();
+    // Voltas desde a última varredura; 0 manda varrer de novo.
+    let mut idade = 0;
     while !fim() {
         std::thread::sleep(PASSO);
         let Some(pid) = jogo else {
             (jogo, servidor) = processos(prefixo);
             continue;
         };
-        let raiz = PathBuf::from(format!("/proc/{pid}/task"));
-        let mut alvos: Vec<(u32, u32)> = numeros(&raiz)
-            .into_iter()
-            .filter(|t| fs::read_to_string(raiz.join(format!("{t}/comm"))).is_ok_and(|n| segura_o_quadro(n.trim())))
-            .map(|t| (pid, t))
-            .collect();
-        if alvos.is_empty() {
-            jogo = None; // fechou
-            continue;
+        if idade == 0 {
+            let raiz = PathBuf::from(format!("/proc/{pid}/task"));
+            alvos = numeros(&raiz)
+                .into_iter()
+                .filter(|t| fs::read_to_string(raiz.join(format!("{t}/comm"))).is_ok_and(|n| segura_o_quadro(n.trim())))
+                .map(|t| (pid, t))
+                .collect();
+            if alvos.is_empty() {
+                jogo = None; // fechou
+                continue;
+            }
+            alvos.sort_unstable();
+            alvos.truncate(MAXIMO);
+            alvos.extend(servidor.map(|s| (s, s)));
         }
-        alvos.sort_unstable();
-        alvos.truncate(MAXIMO);
-        alvos.extend(servidor.map(|s| (s, s)));
+        idade = (idade + 1) % VARREDURA;
         if alternar && desde.elapsed() >= TROCA {
             (ligado, desde) = (!ligado, Instant::now());
             if !ligado {
@@ -122,9 +130,13 @@ pub(crate) fn vigia(prefixo: &Path, alternar: bool, registro: &Path, fim: impl F
         if !ligado {
             continue;
         }
-        for (dono, tid) in alvos {
+        for &(dono, tid) in &alvos {
             let tarefa = PathBuf::from(format!("/proc/{dono}/task/{tid}"));
-            if nice(&tarefa).is_some_and(|n| n > NIVEL) && !recusadas.contains(&tid) {
+            let Some(atual) = nice(&tarefa) else {
+                idade = 0; // a thread sumiu
+                continue;
+            };
+            if atual > NIVEL && !recusadas.contains(&tid) {
                 if sobe(dono, tid) {
                     if !alternar {
                         anota(&format!("subiu {}", fs::read_to_string(tarefa.join("comm")).unwrap_or_default().trim()));

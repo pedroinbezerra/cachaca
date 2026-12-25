@@ -169,7 +169,7 @@ pub(super) fn view(name: u64) -> Option<View> {
 /// Of each shape hash's place, the top 32 bits of the hash, the number of
 /// distinct frames it was seen in (8 bits, saturating) and the low 24 bits
 /// of the frame it was last seen in, for [`recurring`].
-const SEEN_BITS: u32 = 20;
+const SEEN_BITS: u32 = 18;
 static SEEN: [AtomicU64; 1 << SEEN_BITS] = [const { AtomicU64::new(0) }; 1 << SEEN_BITS];
 
 /// Distinct frames a shape of per-frame memory must be seen in before it is

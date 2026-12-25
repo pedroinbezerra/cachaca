@@ -471,23 +471,27 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         rumble_refused: false,
     };
     // The first poll sees the pads there are.
-    thread.tick();
+    thread.tick(true);
     if ready.send(Ok(what)).is_err() {
         thread.stop();
         return;
     }
-    loop {
+    // Quem foi ligado ou desligado se vê a cada 100 voltas: a lista custa
+    // duas alocações.
+    for volta in (0..100u32).cycle() {
         std::thread::sleep(TICK);
-        thread.tick();
+        thread.tick(volta == 0);
     }
 }
 
 impl Thread<'_> {
-    fn tick(&mut self) {
+    fn tick(&mut self, lista: bool) {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        if lista {
+            self.plug();
+        }
         self.read();
         self.rumble();
     }

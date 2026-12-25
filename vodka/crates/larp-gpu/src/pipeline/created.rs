@@ -34,7 +34,9 @@
 //! differ in their padding). The creating thread only puts its record
 //! aside ([`note`]); the files are read and written by whoever saves
 //! ([`save`]: the blobs' writer, and the end). The first save indexes the
-//! files a record at a time, keeping only their keys. A file's
+//! files a record at a time, keeping only their keys. The containers
+//! replayed are read through a read-only mapping of their file ([`Mapped`]):
+//! pages the system can drop, not memory of the process's own. A file's
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
@@ -42,13 +44,20 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Deref;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::PCSTR;
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
+};
 
 use super::Shader;
 use super::host::GraphicsState;
@@ -334,7 +343,10 @@ fn load_disk(dir: &Path) -> io::Result<Disk> {
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> std::io::Result<u64> {
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
+    // Only to cut a torn tail: a mapped file may refuse the call.
+    if file.metadata()?.len() != whole {
+        file.set_len(whole)?;
+    }
     file.seek(SeekFrom::End(0))?;
     let mut out = BufWriter::with_capacity(IO_BUFFER, file);
     if whole == 0 {
@@ -454,8 +466,15 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     };
     if !new_shaders.is_empty() {
-        let bodies = new_shaders.iter().map(|s| s.container.as_slice());
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, bodies) {
+        let bodies = new_shaders.iter().map(|s| &s.container[..]);
+        let path = dir.join(SHADERS_FILE);
+        // Nothing a mapping covers is cut or written over, even after a
+        // write that failed past what `shaders_whole` counts.
+        let mapped = MAPPED_END.load(Ordering::Relaxed);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() >= mapped) {
+            disk.shaders_whole = disk.shaders_whole.max(mapped);
+        }
+        match append(&path, disk.shaders_whole, SHADERS_TAG, bodies) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
                 disk.shaders.extend(new_shaders.into_iter().map(|s| s.hash.clone()));
@@ -496,6 +515,200 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     Some(Ok((count, disk.keys.len())))
+}
+
+/// How far into [`SHADERS_FILE`] a mapping of this run reaches ([`save`]).
+static MAPPED_END: AtomicU64 = AtomicU64::new(0);
+
+/// A read-only view of the first `len` bytes of a file.
+pub(crate) struct Mapped {
+    at: *const u8,
+    len: usize,
+}
+
+// SAFETY: the view is only read, and stands until drop.
+unsafe impl Send for Mapped {}
+// SAFETY: as above.
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    /// `None` for an empty view or if the system refuses it.
+    fn new(file: &std::fs::File, len: usize) -> Option<Mapped> {
+        if len == 0 {
+            return None;
+        }
+        let size = len as u64;
+        // SAFETY: a live file handle; the view keeps the section alive once
+        // its handle is closed.
+        unsafe {
+            let section = CreateFileMappingW(
+                file.as_raw_handle().cast(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                (size >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            );
+            if section.is_null() {
+                return None;
+            }
+            let view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, len);
+            CloseHandle(section);
+            (!view.Value.is_null()).then_some(Mapped { at: view.Value.cast_const().cast(), len })
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `len` readable bytes, which no one cuts or writes over
+        // while the view stands ([`map_shaders`]).
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the view this owns; nothing borrows from it any more.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at.cast_mut().cast() }) };
+    }
+}
+
+/// A shader container's bytes: the title's, in memory, or a place in the
+/// mapped store.
+pub(crate) enum ContainerBytes {
+    Owned(Vec<u8>),
+    Mapped { map: Arc<Mapped>, from: usize, len: usize },
+}
+
+impl Deref for ContainerBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Mapped { map, from, len } => &map.bytes()[*from..*from + *len],
+        }
+    }
+}
+
+impl AsRef<[u8]> for ContainerBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl From<Vec<u8>> for ContainerBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+}
+
+impl From<Cow<'_, [u8]>> for ContainerBytes {
+    fn from(bytes: Cow<'_, [u8]>) -> Self {
+        Self::Owned(bytes.into_owned())
+    }
+}
+
+impl std::fmt::Debug for ContainerBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq<[u8]> for ContainerBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        **self == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for ContainerBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        **self == other[..]
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for ContainerBytes {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        **self == other[..]
+    }
+}
+
+/// The length of `bytes` up to the last whole record, by the rule of
+/// [`read_records`]; 0 without the tag.
+fn whole_length(bytes: &[u8]) -> usize {
+    if !bytes.starts_with(SHADERS_TAG) {
+        return 0;
+    }
+    let mut whole = SHADERS_TAG.len();
+    while let Some((len, rest)) = bytes[whole..].split_first_chunk::<4>() {
+        let len = u32::from_le_bytes(*len) as usize;
+        if len > rest.len() {
+            break;
+        }
+        whole += 4 + len;
+    }
+    whole
+}
+
+/// The store's whole records, mapped; `None` to read the file instead.
+///
+/// The view stays good while the run goes on: it ends at a record's end,
+/// and this process only writes after it ([`MAPPED_END`]).
+fn map_shaders(path: &Path) -> Option<Arc<Mapped>> {
+    // Held against a save: nothing appends or cuts between measuring and mapping.
+    let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    let mut map = Mapped::new(&file, len)?;
+    let whole = whole_length(map.bytes());
+    if whole <= SHADERS_TAG.len() {
+        return None;
+    }
+    if whole < len {
+        // A torn tail: cut now, as the next save would, with no view of it.
+        drop(map);
+        std::fs::OpenOptions::new().write(true).open(path).ok()?.set_len(whole as u64).ok()?;
+        map = Mapped::new(&file, whole)?;
+    }
+    MAPPED_END.fetch_max(whole as u64, Ordering::Relaxed);
+    Some(Arc::new(map))
+}
+
+/// [`parse_shaders`] over a mapping of whole records: the same entries, kept
+/// as places in it.
+fn index_mapped(map: &Arc<Mapped>, needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShader> {
+    let bytes = map.bytes();
+    let mut records = Vec::new();
+    let mut at = SHADERS_TAG.len();
+    while let Some((len, _)) = bytes[at..].split_first_chunk::<4>() {
+        let len = u32::from_le_bytes(*len) as usize;
+        records.push((at + 4, len));
+        at += 4 + len;
+    }
+    let hash = |&(from, len): &(usize, usize)| blake3::hash(&bytes[from..from + len]);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(records.len() / 64).max(1);
+    let mut hashes = vec![blake3::Hash::from_bytes([0; 32]); records.len()];
+    let chunk = (records.len() / (threads * 4)).clamp(16, 256);
+    let work = Mutex::new(records.chunks(chunk).zip(hashes.chunks_mut(chunk)));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let Some((records, output)) = work.lock().unwrap_or_else(|e| e.into_inner()).next() else {
+                    break;
+                };
+                output.iter_mut().zip(records).for_each(|(out, record)| *out = hash(record));
+            });
+        }
+    });
+    let mut stored = HashMap::new();
+    // In file order: a repeated short key selects the last record.
+    for ((from, len), hash) in records.into_iter().zip(hashes) {
+        let hex = hash.to_hex();
+        let key = &hex[..16];
+        if needed.is_none_or(|keys| keys.contains(key)) {
+            let container = ContainerBytes::Mapped { map: Arc::clone(map), from, len };
+            stored.insert(key.to_owned(), StoredShader::Mapped(hash, Some(container)));
+        }
+    }
+    stored
 }
 
 // Bound both the payload and the number of records awaiting hashing.
@@ -574,6 +787,8 @@ fn index_shader_batch(
 /// compares full content hashes with shaders supplied by the title.
 pub(crate) enum StoredShader {
     Bytes(blake3::Hash, Vec<u8>),
+    /// Taken on the first resolve.
+    Mapped(blake3::Hash, Option<ContainerBytes>),
     Shared(Arc<Shader>),
 }
 
@@ -583,6 +798,12 @@ impl StoredShader {
             Self::Shared(shader) => Arc::clone(shader),
             Self::Bytes(hash, bytes) => {
                 let shader = super::shared_shader(stage, *hash, Cow::Owned(std::mem::take(bytes)));
+                *self = Self::Shared(Arc::clone(&shader));
+                shader
+            }
+            Self::Mapped(hash, bytes) => {
+                let bytes = bytes.take().expect("resolved once, then shared");
+                let shader = super::shared_shader(stage, *hash, bytes);
                 *self = Self::Shared(Arc::clone(&shader));
                 shader
             }
@@ -607,7 +828,11 @@ pub(crate) fn selected_containers(needed: &HashSet<&str>) -> HashMap<String, Sto
 
 fn load_containers(needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShader> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return HashMap::new() };
+    let path = dir.join(SHADERS_FILE);
+    if let Some(map) = map_shaders(&path) {
+        return index_mapped(&map, needed);
+    }
+    let Ok(file) = std::fs::File::open(path) else { return HashMap::new() };
     parse_shaders(BufReader::with_capacity(IO_BUFFER, file), needed).unwrap_or_default().0
 }
 

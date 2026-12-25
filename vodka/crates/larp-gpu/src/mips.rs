@@ -236,7 +236,7 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
@@ -492,11 +492,13 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
     bytes: usize,
+    /// When a buffer was last asked for ([`crate::host::now_ms`]).
+    asked: u64,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0, asked: 0 }
     }
 
     /// A block of `class` given back before.
@@ -516,6 +518,38 @@ impl Pool {
         free.push(at);
         self.bytes += cap;
         true
+    }
+
+    /// Takes the largest blocks out, for the caller to free, until at most
+    /// [`POOL_IDLE_BYTES`] stay, once no buffer was asked for in
+    /// [`POOL_IDLE_MS`].
+    fn trim(&mut self, now: u64) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if now.saturating_sub(self.asked) < POOL_IDLE_MS {
+            return out;
+        }
+        for class in (0..POOL_CLASSES).rev() {
+            let cap = 1 << (class + POOL_MIN_SHIFT as usize);
+            while self.bytes > POOL_IDLE_BYTES
+                && let Some(at) = self.take(class, cap)
+            {
+                out.push((at, cap));
+            }
+        }
+        out
+    }
+}
+
+/// How long without a read before the pool shrinks, and to how much.
+const POOL_IDLE_MS: u64 = 30_000;
+const POOL_IDLE_BYTES: usize = 32 << 20;
+
+/// Shrinks the idle pool: once a second or so.
+pub(crate) fn trim_pool(now: u64) {
+    let out = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim(now);
+    for (at, cap) in out {
+        // SAFETY: a pooled block of this size and alignment, now no one's.
+        unsafe { std::alloc::dealloc(at as *mut u8, std::alloc::Layout::from_size_align_unchecked(cap, MEMORY_ALIGN)) };
     }
 }
 
@@ -538,7 +572,12 @@ impl Memory {
         if read_pool()
             && let Some((class, cap)) = class_of(len)
         {
-            let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let reused = {
+                let now = crate::host::now_ms();
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.asked = now;
+                pool.take(class, cap)
+            };
             let at = match reused {
                 Some(at) => {
                     POOL_HITS.fetch_add(1, Relaxed);
@@ -5286,6 +5325,24 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    /// An idle pool shrinks to its floor, largest blocks first; a busy one stays.
+    #[test]
+    fn an_idle_pool_shrinks() {
+        let mut pool = super::Pool::new();
+        pool.asked = 1_000;
+        let (large, big) = super::class_of(16 << 20).unwrap();
+        let (small, little) = super::class_of(4096).unwrap();
+        for at in 1..=6 {
+            assert!(pool.give(large, big, at << 24));
+        }
+        assert!(pool.give(small, little, 4096));
+        assert!(pool.trim(1_000 + super::POOL_IDLE_MS - 1).is_empty());
+        let out = pool.trim(1_000 + super::POOL_IDLE_MS);
+        assert_eq!(out.len(), 5);
+        assert!(out.iter().all(|&(_, cap)| cap == big));
+        assert_eq!(pool.bytes, big + little);
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds

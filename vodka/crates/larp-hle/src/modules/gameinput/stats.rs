@@ -194,6 +194,11 @@ static STATS: LazyLock<Mutex<Stats>> = LazyLock::new(Mutex::default);
 /// When the poll thread last finished reading the host, by `now`.
 static POLLED: AtomicU64 = AtomicU64::new(0);
 
+/// Only `debug!` lines read what is counted here.
+fn off() -> bool {
+    !cfg!(test) && !tracing::enabled!(tracing::Level::DEBUG)
+}
+
 fn stats() -> MutexGuard<'static, Stats> {
     STATS.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -204,12 +209,18 @@ fn frame() -> u64 {
 
 /// A reading call of the title's on `device` (`None`: none named).
 pub(super) fn call(call: Call, device: Option<usize>) {
+    if off() {
+        return;
+    }
     let frame = frame();
     stats().calls[device.unwrap_or(DEVICES).min(DEVICES)].count(call, frame);
 }
 
 /// What a reading call answered instead of a reading.
 pub(super) fn failed(device: Option<usize>, too_old: bool) {
+    if off() {
+        return;
+    }
     let mut s = stats();
     let c = &mut s.calls[device.unwrap_or(DEVICES).min(DEVICES)];
     if too_old {
@@ -220,12 +231,18 @@ pub(super) fn failed(device: Option<usize>, too_old: bool) {
 }
 
 pub(super) fn timestamp() {
+    if off() {
+        return;
+    }
     stats().timestamps += 1;
 }
 
 /// A gamepad reading handed out: its device, sequence and timestamp, the
 /// device's newest sequence, and whether it was the current reading.
 pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: u64, current: bool) {
+    if off() {
+        return;
+    }
     let at = now();
     let frame = frame();
     let me = std::thread::current().id();
@@ -251,6 +268,9 @@ pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: 
 
 /// The poll thread begins a poll.
 pub(super) fn poll_begins() {
+    if off() {
+        return;
+    }
     let at = now();
     let mut s = stats();
     if s.last_poll_start != 0 {
@@ -263,6 +283,9 @@ pub(super) fn poll_begins() {
 /// The poll thread waited `wait` for the host lock and the keyboard's query
 /// took `keys`.
 pub(super) fn poll_host(wait: Duration, keys: Duration) {
+    if off() {
+        return;
+    }
     let mut s = stats();
     s.poll_wait.add_duration(wait);
     s.keys.add_duration(keys);
@@ -270,11 +293,17 @@ pub(super) fn poll_host(wait: Duration, keys: Duration) {
 
 /// The poll thread has read the host and recorded what changed.
 pub(super) fn polled() {
+    if off() {
+        return;
+    }
     POLLED.store(now(), Ordering::Relaxed);
 }
 
 /// One XInputGetState: how long, and whether the slot had a pad.
 pub(super) fn get_state(took: Duration, connected: bool) {
+    if off() {
+        return;
+    }
     let mut s = stats();
     if connected {
         s.get_state.add_duration(took);
@@ -285,11 +314,17 @@ pub(super) fn get_state(took: Duration, connected: bool) {
 
 /// One XInputSetState.
 pub(super) fn set_state(took: Duration) {
+    if off() {
+        return;
+    }
     stats().set_state.add_duration(took);
 }
 
 /// The title's rumble call took `wait` (it leaves the levels for the rumble thread).
 pub(super) fn rumble(wait: Duration) {
+    if off() {
+        return;
+    }
     let mut s = stats();
     s.rumbles += 1;
     s.rumble_wait.add_duration(wait);
@@ -312,6 +347,9 @@ fn same(a: &PadState, b: &PadState) -> bool {
 /// The poll thread read the host's pads: a slot's state that changed and
 /// is active is matched against the other slots' recent ones (`trails`).
 pub(super) fn host_pads(pads: &[Option<PadState>; PADS], at: u64) {
+    if off() {
+        return;
+    }
     let mut s = stats();
     let s = &mut *s;
     for (slot, pad) in pads.iter().enumerate() {
@@ -342,6 +380,9 @@ pub(super) fn host_pads(pads: &[Option<PadState>; PADS], at: u64) {
 
 /// The poll thread made a gamepad reading: the pad's state changed.
 pub(super) fn changed(device: usize, sequence: u64, at: u64) {
+    if off() {
+        return;
+    }
     if device >= PAD_DEVICES {
         return;
     }
@@ -367,6 +408,9 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64) {
 
 /// After each present (`larp_gpu::queue::on_present`).
 pub(super) fn presented() {
+    if off() {
+        return;
+    }
     let at = now();
     let frame = frame();
     let mut s = stats();
@@ -393,6 +437,9 @@ pub(super) fn presented() {
 
 /// The report's line (`larp_gpu::on_every_report`).
 pub(super) fn report() {
+    if off() {
+        return;
+    }
     let packets: Vec<u64> =
         super::HOST_PACKETS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
     let steps: Vec<u64> =

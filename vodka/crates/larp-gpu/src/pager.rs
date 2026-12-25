@@ -2171,7 +2171,7 @@ fn apply_elastic_step(l: &Locked<'_>, step: impl FnOnce(u64, u64) -> u64) -> Opt
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
     let (base, size) = ARENA.arena();
-    if size == 0 {
+    if size == 0 || !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

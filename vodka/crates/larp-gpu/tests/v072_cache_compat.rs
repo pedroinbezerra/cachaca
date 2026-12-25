@@ -95,13 +95,22 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // build() hashes both the translator and shader_cache.rs itself.
+    // build() hashes both the translator (`key::SOURCES_DIGEST`) and
+    // shader_cache.rs itself. The rules by hash are pinned apart, below.
+    let root = repo().join("crates/larp-shader/src");
+    let translator = files(&root).into_iter().filter(|path| {
+        let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        name.ends_with(".rs")
+            && !name.starts_with("emit/by_hash/")
+            && name != "emit/sites/table.rs"
+            && !name.ends_with("_tests.rs")
+            && !name.ends_with("/tests.rs")
+    });
     pin(
         "translator",
-        larp_shader::sources().iter().copied().chain([SHADER]),
-        "5c0cd71f6f1dfd810718e3a999338cfbc9019624ca56540eb37102d1f2e465a9",
+        translator.map(|path| fs::read_to_string(path).unwrap()).chain([SHADER.to_owned()]),
+        "7b58f37b9b60c026e1487451ba17ae0a0ea3f8b4a1ee7da96613e3aa40fcaa40",
     );
-    // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
     let rules = files(&src.join("by_hash"))
         .into_iter()

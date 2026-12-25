@@ -1,6 +1,6 @@
 import re,glob,os,sys,statistics as st
 B=os.path.expanduser("~/.cache/vodka-motor/med/"); d={}
-for f in sorted(glob.glob(B+"c-*/log")):
+for f in sorted(glob.glob(B+os.environ.get("PREFIXO","c")+"-*/log")):
     m,v=f.split("/")[-2].split("-")[1:]
     if not os.path.exists(os.path.dirname(f)+"/ok"): continue
     for l in open(f,errors="replace"):
@@ -16,7 +16,7 @@ for m in d:
     x=[a[0] for a in d[m]]; y=[a[1] for a in d[m]]; mx,my=st.mean(x),st.mean(y)
     num+=sum((a-mx)*(b-my) for a,b in zip(x,y)); den+=sum((a-mx)**2 for a in x)
 k=num/den; print("ms por mil objetos %.2f"%k)
-for m in ("sem","pag","raios","tudo","leve"):
+for m in ("sem","pag","raios","tudo","leve","geo","bloco","ambos"):
     if m not in d: continue
     r=[y-k*(x-7) for x,y,_,_ in d[m]]; e=st.stdev(r)/len(r)**.5 if len(r)>1 else 0
     print("%-6s n=%2d  a 7 mil objetos: %.1f ms +-%.1f = %.1f FPS; preparo %.1f; VRAM sem cache %d; voltas %s"%(m,len(r),st.mean(r),e,1000/st.mean(r),st.mean(z[2] for z in d[m]),max(d.get(m+"|mem",[0])),{v:round(st.mean([y-k*(x-7) for x,y,_,w in d[m] if w==v]),1) for v in sorted({z[3] for z in d[m]})}))

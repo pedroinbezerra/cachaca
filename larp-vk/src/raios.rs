@@ -128,9 +128,17 @@ impl Lista<'_> {
             // SAFETY: consultas só desta lista, e destinos vivos do jogo.
             unsafe {
                 d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().memory_barriers(&antes));
-                medidas.iter().for_each(|(m, _)| d.cmd_reset_query_pool(c, m.consultas, m.i, 1));
-                medidas.iter().for_each(|(m, a)| self.b.raios.cmd_write_acceleration_structures_properties(c, &[*a], tipo, m.consultas, m.i));
-                medidas.iter().for_each(|(m, _)| d.cmd_copy_query_pool_results(c, m.consultas, m.i, 1, m.para, m.em, 8, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT));
+                // Consultas seguidas vão num comando só.
+                let juntas = || medidas.chunk_by(|(a, _), (b, _)| a.consultas == b.consultas && a.i + 1 == b.i);
+                juntas().for_each(|t| d.cmd_reset_query_pool(c, t[0].0.consultas, t[0].0.i, t.len() as u32));
+                for t in juntas() {
+                    let quais: Vec<_> = t.iter().map(|x| x.1).collect();
+                    self.b.raios.cmd_write_acceleration_structures_properties(c, &quais, tipo, t[0].0.consultas, t[0].0.i);
+                }
+                for t in medidas.chunk_by(|(a, _), (b, _)| a.consultas == b.consultas && a.i + 1 == b.i && a.para == b.para && a.em + 8 == b.em) {
+                    let m = &t[0].0;
+                    d.cmd_copy_query_pool_results(c, m.consultas, m.i, t.len() as u32, m.para, m.em, 8, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT);
+                }
                 d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().memory_barriers(&depois));
             }
         }

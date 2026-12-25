@@ -15,7 +15,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -136,67 +135,27 @@ pub struct Connection {
     state: Mutex<State>,
 }
 
-enum Decoder {
-    Lib(larp_opus::Decoder),
-    Pure(OpusDecoder),
-}
-
-/// Whether `libopus 1.5.2` is used for Opus decoding (default ON;
-/// set `LARP_OPUS=pure` to fall back to `opus-pure`).
-fn use_libopus() -> bool {
-    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USE.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_OPUS").as_deref().map(str::trim),
-            Ok("pure") | Ok("opus-pure") | Ok("0")
-        );
-        if on {
-            tracing::info!("audio decoder: Opus packets decoded with libopus 1.5.2 (set LARP_OPUS=pure for opus-pure)");
-        }
-        on
-    })
-}
+struct Decoder(larp_opus::Decoder);
 
 impl Decoder {
     fn new(rate: u32, channels: usize) -> Result<Self, String> {
-        if use_libopus() {
-            larp_opus::Decoder::new(rate, channels)
-                .map(Self::Lib)
-                .map_err(|e| format!("libopus {}", e.0))
-        } else {
-            OpusDecoder::new(rate as i32, channels)
-                .map(Self::Pure)
-                .map_err(|e| format!("{e:?}"))
-        }
+        larp_opus::Decoder::new(rate, channels)
+            .map(Self)
+            .map_err(|e| format!("libopus {}", e.0))
     }
 
     fn channels(&self) -> usize {
-        match self {
-            Self::Lib(d) => d.channels(),
-            Self::Pure(d) => d.channels(),
-        }
+        self.0.channels()
     }
 
     fn reset_state(&mut self) {
-        match self {
-            Self::Lib(d) => {
-                let _ = d.reset_state();
-            }
-            Self::Pure(d) => {
-                let _ = d.reset_state();
-            }
-        }
+        let _ = self.0.reset_state();
     }
 
     fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, String> {
-        match self {
-            Self::Lib(d) => d
-                .decode(packet, max_frames, pcm)
-                .map_err(|e| format!("libopus {}", e.0)),
-            Self::Pure(d) => d
-                .decode(packet, max_frames, pcm)
-                .map_err(|e| format!("{e:?}")),
-        }
+        self.0
+            .decode(packet, max_frames, pcm)
+            .map_err(|e| format!("libopus {}", e.0))
     }
 }
 

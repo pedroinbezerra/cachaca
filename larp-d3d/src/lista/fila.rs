@@ -169,8 +169,16 @@ struct Preparo {
 }
 static PREPARO: Mutex<Option<Preparo>> = Mutex::new(None);
 
-/// Envia os preparos pendentes, depois de `depois`; devolve o último.
-fn prepara(depois: Option<Marca>) -> Result<Option<Marca>> {
+/// `VODKA_PREPARO_JUNTO=1`: na fila gráfica, o preparo vai no mesmo
+/// `vkQueueSubmit2` das listas.
+fn preparo_junto() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("VODKA_PREPARO_JUNTO").is_some_and(|v| v == "1"))
+}
+
+/// Grava os preparos pendentes e os entrega a `envia` (a lista e o sinal
+/// dela), com `PREPARO` trancado; devolve o último.
+fn prepara(envia: impl FnOnce(vk::CommandBuffer, Marca) -> Result<()>) -> Result<Option<Marca>> {
     let (p, d) = (placa(), &placa().base.dev);
     let mut t = PREPARO.lock().unwrap();
     // Sempre: os que terminaram seguram recursos que o jogo já pode ter solto.
@@ -196,7 +204,7 @@ fn prepara(depois: Option<Marca>) -> Result<Option<Marca>> {
             d.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(erro_vk)?;
             novo.grava(c);
             d.end_command_buffer(c).map_err(erro_vk)?;
-            p.filas[0].envia(&p.base, depois.as_slice(), &[c], &[(t.cerca.0, t.valor + 1)]).map_err(erro_r)?;
+            envia(c, (t.cerca.0, t.valor + 1))?;
             t.valor += 1;
             t.voando.push_back((t.valor, c, novo));
         }
@@ -234,18 +242,44 @@ impl Fila {
         }
         let troca = e.trocou.then_some((self.ordem.0, e.enviado));
         e.esperas.extend(troca);
+        let proximo = (self.ordem.0, e.enviado + 1);
+        let (mut perto, mut longe) = ([proximo; 4], Vec::new());
+        let s: &[Marca] = if sinais.len() < perto.len() {
+            perto[1..=sinais.len()].copy_from_slice(sinais);
+            &perto[..=sinais.len()]
+        } else {
+            longe.push(proximo);
+            longe.extend_from_slice(sinais);
+            &longe
+        };
+        let fila = &p.filas[self.qual];
+        let mut foi = false;
         if !e.listas.is_empty() {
             // A fila gráfica recebe o preparo antes: a ordem dela basta.
-            if let Some(m) = prepara(troca)? && self.qual != 0 && m.1 > e.visto {
+            let m = prepara(|c, sinal| {
+                // SAFETY: o preparo está gravado; o jogo mantém as listas até
+                // uma cerca dizer que rodaram.
+                unsafe {
+                    if self.qual == 0 && preparo_junto() {
+                        e.anota("listas", e.listas.len(), sinais);
+                        fila.envia_juntos(&p.base, [(troca.as_slice(), &[c], &[sinal]), (&e.esperas, &e.listas, s)]).map_err(erro_r)?;
+                        foi = true;
+                        Ok(())
+                    } else {
+                        p.filas[0].envia(&p.base, troca.as_slice(), &[c], &[sinal]).map_err(erro_r)
+                    }
+                }
+            })?;
+            if let Some(m) = m && self.qual != 0 && m.1 > e.visto {
                 e.visto = m.1;
                 e.esperas.push(m);
             }
         }
-        let mut s = vec![(self.ordem.0, e.enviado + 1)];
-        s.extend_from_slice(sinais);
-        e.anota("listas", e.listas.len(), sinais);
-        // SAFETY: o jogo mantém as listas até uma cerca dizer que rodaram.
-        unsafe { p.filas[self.qual].envia(&p.base, &e.esperas, &e.listas, &s) }.map_err(erro_r)?;
+        if !foi {
+            e.anota("listas", e.listas.len(), sinais);
+            // SAFETY: o jogo mantém as listas até uma cerca dizer que rodaram.
+            unsafe { fila.envia(&p.base, &e.esperas, &e.listas, s) }.map_err(erro_r)?;
+        }
         e.esperas.clear();
         e.listas.clear();
         e.enviado += 1;

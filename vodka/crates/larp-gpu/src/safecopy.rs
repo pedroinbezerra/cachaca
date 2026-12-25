@@ -219,6 +219,61 @@ std::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".seh_endproc",
+    // Whether `rdx` (32 or more) bytes at `rcx` are all zeros: 1 if so, 0 if
+    // not or if a page faulted. Loads only.
+    ".p2align 4",
+    ".globl larp_all_zero_avx2",
+    ".def larp_all_zero_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_all_zero_avx2",
+    "larp_all_zero_avx2:",
+    ".seh_endprologue",
+    ".globl larp_all_zero_avx2_at",
+    "larp_all_zero_avx2_at:",
+    "cmp rdx, 128",
+    "jb 3f",
+    "2:",
+    "vmovdqu ymm0, [rcx]",
+    "vpor ymm0, ymm0, [rcx + 32]",
+    "vpor ymm0, ymm0, [rcx + 64]",
+    "vpor ymm0, ymm0, [rcx + 96]",
+    "vptest ymm0, ymm0",
+    "jnz 6f",
+    "add rcx, 128",
+    "sub rdx, 128",
+    "cmp rdx, 128",
+    "jae 2b",
+    "3:",
+    "cmp rdx, 32",
+    "jb 4f",
+    "vmovdqu ymm0, [rcx]",
+    "vptest ymm0, ymm0",
+    "jnz 6f",
+    "add rcx, 32",
+    "sub rdx, 32",
+    "jmp 3b",
+    "4:",
+    // The last vector ends where the range ends, over bytes already seen.
+    "test rdx, rdx",
+    "jz 5f",
+    "vmovdqu ymm0, [rcx + rdx - 32]",
+    "vptest ymm0, ymm0",
+    "jnz 6f",
+    "5:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "6:",
+    "vzeroupper",
+    ".globl larp_all_zero_avx2_end",
+    "larp_all_zero_avx2_end:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_all_zero_avx2_fault",
+    "larp_all_zero_avx2_fault:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -227,6 +282,7 @@ unsafe extern "C" {
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn larp_all_zero_avx2(src: *const u8, len: usize) -> u32;
     /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_end: u8;
@@ -234,6 +290,9 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_at: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    static larp_all_zero_avx2_at: u8;
+    static larp_all_zero_avx2_end: u8;
+    static larp_all_zero_avx2_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -289,6 +348,12 @@ fn install() {
             }
             if rip >= avx2_at && rip < avx2_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let zero_at = std::ptr::addr_of!(larp_all_zero_avx2_at) as usize;
+            let zero_end = std::ptr::addr_of!(larp_all_zero_avx2_end) as usize;
+            if rip >= zero_at && rip < zero_end {
+                context.Rip = std::ptr::addr_of!(larp_all_zero_avx2_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -479,6 +544,28 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (src, dst, len);
+        false
+    }
+}
+
+/// Whether the `len` bytes at `src` are all zeros, read in place with
+/// nothing written: for a caller of [`copy_known`] that needs no copy of
+/// zeros. False also where it cannot tell (a page faulted, no AVX2, under 32
+/// bytes): the caller then copies and looks.
+pub(crate) fn all_zero_known(src: *const u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len < 32 || !std::arch::is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        install();
+        // SAFETY: AVX2 and at least 32 bytes; a fault reading the source goes
+        // to the failure return.
+        unsafe { larp_all_zero_avx2(src, len) != 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, len);
         false
     }
 }
@@ -695,6 +782,31 @@ mod tests {
         }
         assert!(copy_known([42; 256].as_ptr(), dst.as_mut_ptr(), dst.len()));
         assert_eq!(dst, [42; 256]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn zeros_are_told_in_place_up_to_the_last_byte() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut bytes = vec![0u8; 4096 + 64];
+        for len in [32, 33, 63, 64, 127, 128, 129, 255, 4095, 4096] {
+            for from in [0, 1, 31] {
+                assert!(all_zero_known(bytes[from..].as_ptr(), len), "{len} {from}");
+                for at in [0, len / 2, len - 1] {
+                    bytes[from + at] = 1;
+                    assert!(!all_zero_known(bytes[from..].as_ptr(), len), "{len} {from} {at}");
+                    bytes[from + at] = 0;
+                }
+                // What lies past the range is not looked at.
+                bytes[from + len] = 1;
+                assert!(all_zero_known(bytes[from..].as_ptr(), len), "{len} {from}");
+                bytes[from + len] = 0;
+            }
+        }
+        assert!(!all_zero_known(std::ptr::null(), 4096));
+        assert!(!all_zero_known(bytes.as_ptr(), 31));
     }
 
     #[cfg(feature = "diagnostics")]

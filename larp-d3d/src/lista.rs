@@ -5,6 +5,8 @@ mod comandos;
 mod copias;
 pub(crate) mod fila;
 
+pub use comandos::{copia_regioes, sobe_textura};
+
 use crate::comum::placa;
 use ash::{khr, vk};
 use std::sync::{Mutex, OnceLock};

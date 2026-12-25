@@ -11,13 +11,14 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::{
-    Mode, config_path, config_value, expand_home, game_title, sem_limite, medidor_disponivel, prepared_command, rebar_on,
+    Mode, com_prioridade, config_path, config_value, expand_home, game_title, sem_limite, medidor_disponivel, prepared_command, rebar_on,
     resolve_game, set_config_value, set_sem_limite,
 };
 
 const PROFILES: [(&str, &str); 2] = [("series-s", "Xbox Series S"), ("series-x", "Xbox Series X")];
 
 pub fn run(prepara: bool) -> Result<(), String> {
+    std::thread::spawn(com_prioridade);
     let path = config_path()?;
     let mut app = App {
         console: config_value(&path, "console").unwrap_or_else(|| "series-s".into()),
@@ -58,8 +59,11 @@ pub fn run(prepara: bool) -> Result<(), String> {
                 while let Some(app) = dela.upgrade() {
                     let mut app = app.lock().unwrap();
                     if app.task.is_some() {
+                        let antes = app.status.clone();
                         app.poll_task();
-                        ctx.request_repaint();
+                        if app.status != antes || app.task.is_none() {
+                            ctx.request_repaint();
+                        }
                     }
                     drop(app);
                     std::thread::sleep(Duration::from_millis(500));
@@ -281,11 +285,11 @@ impl App {
                 self.status = e;
             }
             let hint = if self.medidor_ok {
-                "FPS, CPU, GPU, VRAM, RAM e gráfico de estabilidade. Shift direito + F12 mostra ou esconde durante o jogo."
+                "FPS, CPU, GPU, VRAM, RAM e gráfico de estabilidade. Com a caixa marcada, Shift direito + F12 mostra ou esconde durante o jogo; desmarcada, ele nem é carregado."
             } else {
                 "Instale o MangoHud oficial para usar o medidor."
             };
-            let check = ui.add_enabled(self.medidor_ok, egui::Checkbox::new(&mut self.medidor, "Medidor visível ao iniciar (Shift dir. + F12)"));
+            let check = ui.add_enabled(self.medidor_ok, egui::Checkbox::new(&mut self.medidor, "Carregar o medidor ao jogar (Shift dir. + F12)"));
             if check.on_hover_text(hint).on_disabled_hover_text(hint).changed() {
                 let value = if self.medidor { "true" } else { "false" };
                 if let Err(e) = set_config_value(&self.path, "medidor", value) {
@@ -376,7 +380,7 @@ impl eframe::App for Janela {
                 Screen::Settings => app.settings_screen(ui),
             }
         });
-        if app.task.is_some() || app.picking.is_some() {
+        if app.picking.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
     }

@@ -24,7 +24,7 @@ static BUFFERS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
 struct Marco {
     que: String,
     pipeline: u64,
-    raiz: Option<Arc<Raiz>>,
+    raiz: Option<&'static Raiz>,
     palavras: [u32; 64],
 }
 
@@ -41,10 +41,10 @@ pub fn buffer(em: u64, n: u64, vive: bool) {
 }
 
 impl Base {
-    pub(crate) fn marca(&self, c: vk::CommandBuffer, pipeline: vk::Pipeline, raiz: Option<&Arc<Raiz>>, palavras: &[u32; 64], que: impl FnOnce() -> String) {
+    pub(crate) fn marca(&self, c: vk::CommandBuffer, pipeline: vk::Pipeline, raiz: Option<&'static Raiz>, palavras: &[u32; 64], que: impl FnOnce() -> String) {
         if let Some(d) = &self.diag {
             // De propósito nunca é solto: a placa pode apontá-lo a qualquer momento.
-            let m = Box::leak(Box::new(Marco { que: que(), pipeline: pipeline.as_raw(), raiz: raiz.cloned(), palavras: *palavras }));
+            let m = Box::leak(Box::new(Marco { que: que(), pipeline: pipeline.as_raw(), raiz, palavras: *palavras }));
             // SAFETY: o marco vive para sempre.
             unsafe { d.marca.cmd_set_checkpoint(c, (m as *const Marco).cast()) };
         }

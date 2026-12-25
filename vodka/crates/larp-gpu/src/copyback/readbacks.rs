@@ -314,7 +314,10 @@ const N: usize = 41;
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn add(i: usize, n: u64) {
-    EVER[i].fetch_add(n, Relaxed);
+    // Só os relatórios de diagnóstico e os testes leem.
+    if cfg!(any(test, feature = "diagnostics")) {
+        EVER[i].fetch_add(n, Relaxed);
+    }
 }
 
 /// With the check: compares asked for and not yet sent.
@@ -605,7 +608,9 @@ pub(crate) fn land(backs: Vec<Back>) {
         rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
-        EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+        if cfg!(any(test, feature = "diagnostics")) {
+            EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+        }
         let alive = rb.lock_alive();
         if !*alive {
             add(GONE, 1);
