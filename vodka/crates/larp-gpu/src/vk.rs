@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12Device, ID3D12GraphicsCommandList,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -250,61 +250,6 @@ impl Copies {
         Link::new(device).map(Self)
     }
 
-    /// Records `regions`, behind every copy recorded before and ahead of all
-    /// after. False with nothing recorded where a resource has no buffer.
-    ///
-    /// # Safety
-    ///
-    /// `list` is open, on this device; the resources are live buffers until it
-    /// has run, hold the regions, and no two regions write the same bytes.
-    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList, regions: &mut [Region]) -> bool {
-        regions.sort_unstable_by_key(|r| (r.0, r.1, r.2.dst_offset));
-        let mut groups = Vec::new();
-        let mut last = None;
-        for group in regions.chunk_by_mut(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let (to, from, _) = group[0];
-            let into = match last {
-                Some((resource, buffer)) if resource == to => buffer,
-                _ => {
-                    // SAFETY: a live resource.
-                    let Some(buffer) = (unsafe { self.buffer(to) }) else { return false };
-                    last = Some((to, buffer));
-                    buffer
-                }
-            };
-            // SAFETY: as above.
-            let Some(source) = (unsafe { self.buffer(from) }) else { return false };
-            groups.push((into, source, group));
-        }
-        let transfer = vk::PipelineStageFlags::TRANSFER;
-        let wrote = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-        let mut copies = Vec::new();
-        let device = &self.0.device;
-        // SAFETY: the caller's contract. vkd3d-proton does not see these
-        // copies, so the order it would keep is said here.
-        unsafe {
-            let buffer = self.0.open(list);
-            let order = |before| {
-                device.cmd_pipeline_barrier(buffer, transfer, before, vk::DependencyFlags::empty(), &wrote, &[], &[]);
-            };
-            order(transfer);
-            for ((into, into_at), (source, source_at), group) in groups {
-                copies.clear();
-                copies.extend(group.iter().map(|(_, _, c)| vk::BufferCopy {
-                    src_offset: c.src_offset + source_at,
-                    dst_offset: c.dst_offset + into_at,
-                    size: c.size,
-                }));
-                device.cmd_copy_buffer(buffer, source, into, &copies);
-            }
-            order(vk::PipelineStageFlags::ALL_COMMANDS);
-        }
-        self.0.close(list);
-        true
-    }
-
     /// # Safety
     ///
     /// `resource` is a live `ID3D12Resource`.
@@ -317,24 +262,6 @@ impl Copies {
         (handle != 0).then(|| (vk::Buffer::from_raw(handle), offset))
     }
 
-    /// The same copies in D3D12, for where [`Self::record`] could not.
-    ///
-    /// # Safety
-    ///
-    /// As [`Self::record`].
-    pub(crate) unsafe fn record_d3d12(list: &ID3D12GraphicsCommandList, regions: &[Region]) {
-        for &(to, from, c) in regions {
-            let (to, from) = (to as *mut c_void, from as *mut c_void);
-            // SAFETY: the caller's contract: both are live resources.
-            unsafe {
-                let (Some(to), Some(from)) = (ID3D12Resource::from_raw_borrowed(&to), ID3D12Resource::from_raw_borrowed(&from))
-                else {
-                    continue;
-                };
-                list.CopyBufferRegion(to, c.dst_offset, from, c.src_offset, c.size);
-            }
-        }
-    }
 }
 
 /// A compute pipeline that takes everything through push constants.
@@ -396,28 +323,6 @@ impl Commands<'_> {
         }
     }
 
-    /// Runs one group of `pass` with nothing of the queue beside it: after
-    /// all before it, and before all after it.
-    ///
-    /// # Safety
-    ///
-    /// As [`Self::dispatch`]; no dispatch of this pass may follow.
-    pub(crate) unsafe fn alone(&self, pass: &Pass, push: &[u8]) {
-        let all = vk::PipelineStageFlags::ALL_COMMANDS;
-        let memory = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-        let Pass { link: Link { device, .. }, layout, pipeline } = pass;
-        // SAFETY: the buffer is open, and both passes are one device's.
-        unsafe {
-            let barrier = || device.cmd_pipeline_barrier(self.buffer, all, all, vk::DependencyFlags::empty(), &memory, &[], &[]);
-            barrier();
-            device.cmd_bind_pipeline(self.buffer, vk::PipelineBindPoint::COMPUTE, *pipeline);
-            device.cmd_push_constants(self.buffer, *layout, vk::ShaderStageFlags::COMPUTE, 0, push);
-            device.cmd_dispatch(self.buffer, 1, 1, 1);
-            barrier();
-        }
-    }
 }
 
 impl Drop for Commands<'_> {
@@ -468,8 +373,6 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
-    const SIZE: u64 = 4 << 20;
-    const TILE: u64 = 64 << 10;
 
     fn desc(size: u64) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
@@ -490,27 +393,6 @@ mod tests {
         // SAFETY: a live device and descriptions that outlive the call.
         unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc(size), state, None, &mut out) }.expect("buffer");
         out.expect("buffer")
-    }
-
-    /// Disjoint pieces of [0, SIZE), with sources elsewhere, in no order.
-    fn pieces(seed: &mut u32, step: u64) -> Vec<(u64, u64, u64)> {
-        let mut next = |n: u64| {
-            *seed ^= *seed << 13;
-            *seed ^= *seed >> 17;
-            *seed ^= *seed << 5;
-            u64::from(*seed) % n
-        };
-        let mut all = Vec::new();
-        let mut at = next(64);
-        while at + step < SIZE {
-            let len = 1 + next(step);
-            all.push((at, next(SIZE - len), len));
-            at += len + next(3) * next(32);
-        }
-        for i in (1..all.len()).rev() {
-            all.swap(i, next(i as u64 + 1) as usize);
-        }
-        all
     }
 
     /// Every level of textures of each block size, sent up by D3D12 and by Vulkan.
@@ -632,121 +514,6 @@ mod tests {
                 println!("{format:?}: {n} levels the same");
             }
             CloseHandle(event).expect("event closed");
-        }
-    }
-
-    /// Every byte of three kinds of buffer, by D3D12 and by Vulkan.
-    #[test]
-    #[ignore = "needs a card and vkd3d-proton"]
-    fn copies_reach_every_kind_of_buffer_in_order() {
-        // SAFETY: each object lives until the fence says the card is done.
-        unsafe {
-            let mut device = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
-            let device: ID3D12Device = device.expect("D3D12 device");
-            let copies = Copies::new(&device).expect("Vulkan copies");
-            let queue: ID3D12CommandQueue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
-                .expect("copy queue");
-            let direct: ID3D12CommandQueue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-                .expect("queue");
-            let heap = |size| {
-                let mut heap: Option<ID3D12Heap> = None;
-                let desc = D3D12_HEAP_DESC {
-                    SizeInBytes: size,
-                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-                    ..Default::default()
-                };
-                device.CreateHeap(&desc, &mut heap).expect("heap");
-                heap.expect("heap")
-            };
-            let common = D3D12_RESOURCE_STATE_COMMON;
-            let (placed_in, tiles_in) = (heap(SIZE + TILE), heap(SIZE));
-            let (mut placed, mut reserved): (Option<ID3D12Resource>, Option<ID3D12Resource>) = (None, None);
-            device.CreatePlacedResource(&placed_in, TILE, &desc(SIZE), common, None, &mut placed).expect("placed");
-            device.CreateReservedResource(&desc(SIZE), common, None, &mut reserved).expect("reserved");
-            let reserved = reserved.expect("reserved");
-            let (fence, event): (ID3D12Fence, _) =
-                (device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence"), CreateEventW(None, false, false, None).expect("event"));
-            // The tiles backwards, so that an address taken for the heap's shows.
-            let count = (SIZE / TILE) as u32;
-            let starts: Vec<u32> = (0..count).rev().collect();
-            let ones = vec![1u32; count as usize];
-            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; count as usize];
-            direct.UpdateTileMappings(
-                &reserved, 1, Some(&D3D12_TILED_RESOURCE_COORDINATE::default()),
-                Some(&D3D12_TILE_REGION_SIZE { NumTiles: count, ..Default::default() }),
-                &tiles_in, count, Some(flags.as_ptr()), Some(starts.as_ptr()), Some(ones.as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-            direct.Signal(&fence, 1).expect("signal");
-            queue.Wait(&fence, 1).expect("wait");
-            let mut mark = 1;
-            let source = committed(&device, D3D12_HEAP_TYPE_UPLOAD, SIZE, D3D12_RESOURCE_STATE_GENERIC_READ);
-            let mut data = std::ptr::null_mut();
-            source.Map(0, None, Some(&mut data)).expect("map");
-            let bytes: Vec<u8> = (0..SIZE as u32).map(|i| (i.wrapping_mul(0x9e37_79b1) >> 24) as u8).collect();
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len());
-            let back = committed(&device, D3D12_HEAP_TYPE_READBACK, SIZE, D3D12_RESOURCE_STATE_COPY_DEST);
-            let plain = committed(&device, D3D12_HEAP_TYPE_DEFAULT, SIZE, common);
-            let mut seed = 0x1234_5678;
-            for (name, to) in [("committed", &plain), ("placed", &placed.expect("placed")), ("reserved", &reserved)] {
-                for vulkan in [false, true] {
-                    // The whole, then two rounds over each other's bytes.
-                    let rounds = [vec![(0, 0, SIZE)], pieces(&mut seed, 8192), pieces(&mut seed, 1024)];
-                    let mut expected = vec![0u8; SIZE as usize];
-                    let mut took = Vec::new();
-                    let mut run = |lists: &[&dyn Fn(&ID3D12GraphicsCommandList)]| {
-                        let allocator: ID3D12CommandAllocator =
-                            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).expect("allocator");
-                        for record in lists {
-                            let list: ID3D12GraphicsCommandList =
-                                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).expect("list");
-                            record(&list);
-                            list.Close().expect("closed");
-                            queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
-                            mark += 1;
-                            queue.Signal(&fence, mark).expect("signal");
-                            fence.SetEventOnCompletion(mark, event).expect("event");
-                            WaitForSingleObject(event, INFINITE);
-                        }
-                    };
-                    for round in &rounds {
-                        for &(at, from, len) in round {
-                            let (at, from, len) = (at as usize, from as usize, len as usize);
-                            expected[at..at + len].copy_from_slice(&bytes[from..from + len]);
-                        }
-                    }
-                    let timed = std::cell::RefCell::new(&mut took);
-                    let write = |list: &ID3D12GraphicsCommandList| {
-                        for round in &rounds {
-                            let mut regions: Vec<Region> = round
-                                .iter()
-                                .map(|&(at, from, len)| region(to.as_raw() as usize, at, source.as_raw() as usize, from, len))
-                                .collect();
-                            let start = std::time::Instant::now();
-                            if vulkan {
-                                assert!(copies.record(list, &mut regions));
-                            } else {
-                                Copies::record_d3d12(list, &regions);
-                            }
-                            timed.borrow_mut().push((regions.len(), start.elapsed().as_secs_f64() * 1e6));
-                        }
-                    };
-                    let read = |list: &ID3D12GraphicsCommandList| list.CopyBufferRegion(&back, 0, to, 0, SIZE);
-                    run(&[&write, &read]);
-                    let mut got = std::ptr::null_mut();
-                    back.Map(0, None, Some(&mut got)).expect("map back");
-                    let got = std::slice::from_raw_parts(got.cast::<u8>(), SIZE as usize);
-                    let wrong = got.iter().zip(&expected).position(|(a, b)| a != b);
-                    back.Unmap(0, None);
-                    println!("{name} vulkan={vulkan}: {took:.0?} us");
-                    assert_eq!(wrong, None, "{name} vulkan={vulkan}: first wrong byte");
-                }
-            }
-            CloseHandle(event).expect("event closed");
-            device.GetDeviceRemovedReason().expect("device kept");
         }
     }
 }

@@ -67,7 +67,9 @@ pub(super) fn submit(frame: u64) {
     if !publish_ready(&READY, &MIPS) {
         return;
     }
-    if mode == CompactionMode::Worker {
+    // `VODKA_AUD_COMPACT_THREAD` ("0" off): "always" keeps its rule (compaction
+    // without pressure too) and runs on the worker, not on this thread.
+    if mode == CompactionMode::Worker || mode == CompactionMode::Always && always_on_worker() {
         let worker = WORKER.get_or_init(|| {
             let lowered = std::sync::Once::new();
             Ahead::start("larp-mip-compaction", 1, move |()| {
@@ -117,6 +119,11 @@ pub(super) fn submit(frame: u64) {
     }
 }
 
+fn always_on_worker() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_AUD_COMPACT_THREAD").map_or(true, |v| v.trim() != "0"))
+}
+
 // Optimized replay builds filter debug messages. Avoid timing and logging
 // each batch in scored runs, and omit this instrumentation from releases.
 #[cfg(feature = "replay")]
@@ -153,7 +160,7 @@ fn prepare(caller: Caller) {
             return Ok(Attempt::Skip);
         };
         let Some((texture, bytes)) = crate::texheap::relocate(host, old) else {
-            COMPACTED[3].fetch_add(1, Relaxed);
+            diagnostico::soma(&COMPACTED[3], 1);
             // SAFETY: synchronous result of this thread's relocation.
             return Err(match unsafe { larp_d3d12ma_last_refusal() } {
                 1 => Refusal::NoFit,
@@ -236,7 +243,7 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
             let dropped = m
                 .store
                 .drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some());
-            COMPACTED[2].fetch_add(dropped, Relaxed);
+            diagnostico::soma(&COMPACTED[2], dropped);
             if std::ptr::eq(lock, &MIPS) {
                 sync_kept_bytes(m);
             }
@@ -543,8 +550,8 @@ fn publish_ready(ready: &Mutex<Vec<Placement>>, lock: &RwLock<Option<Mips>>) -> 
         }
     }
     drop(guard);
-    COMPACTED[0].fetch_add(moved, Relaxed);
-    COMPACTED[1].fetch_add(bytes, Relaxed);
+    diagnostico::soma(&COMPACTED[0], moved);
+    diagnostico::soma(&COMPACTED[1], bytes);
     #[cfg(feature = "replay")]
     if let Some(start) = start {
         tracing::info!(

@@ -9,6 +9,7 @@
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -41,10 +42,34 @@ static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 /// The layout of every live `XMemAllocDefault` block, by the user pointer
 /// handed out: the trusted record a free is checked against (the header
 /// below the pointer is the title's to corrupt and proves nothing).
-static REGISTRY: [LazyLock<Mutex<HashMap<usize, Layout>>>; 32] =
-    [const { LazyLock::new(|| Mutex::new(HashMap::new())) }; 32];
+static REGISTRY: [LazyLock<Mutex<Registry>>; 32] =
+    [const { LazyLock::new(|| Mutex::new(Registry::default())) }; 32];
 
-fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
+type Registry = HashMap<usize, Layout, BuildHasherDefault<AddressHasher>>;
+
+/// The keys are our own heap's addresses: one multiplication spreads them
+/// (the table takes the high bits and the low ones; the rotation brings
+/// mixed bits down).
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_usize(b as usize ^ self.0 as usize);
+        }
+    }
+
+    fn write_usize(&mut self, address: usize) {
+        self.0 = (address as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(26);
+    }
+}
+
+fn registry_for(user: usize) -> &'static Mutex<Registry> {
     // Mix in higher bits so page-aligned blocks also spread across shards.
     &REGISTRY[((user >> 6) ^ (user >> 14)) & (REGISTRY.len() - 1)]
 }
@@ -56,10 +81,10 @@ fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
 /// `insert` that had to grow the map under memory pressure would abort
 /// across that boundary instead of letting the caller return null.
 fn register_block(
-    registry: &Mutex<HashMap<usize, Layout>>,
+    registry: &Mutex<Registry>,
     user: usize,
     layout: Layout,
-    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+    reserve: impl FnOnce(&mut Registry) -> Result<(), std::collections::TryReserveError>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
     if reserve(&mut registry).is_err() {
@@ -86,8 +111,6 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
-/// The host's write watching (not in windows-sys' memory module).
-const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// With `MEM_RELEASE`: joins placeholders that lie side by side (not in
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
@@ -260,12 +283,8 @@ pub extern "system" fn XMemVirtualAlloc(
     let constrained = base.is_null();
     if constrained {
         kind |= MEM_RESERVE;
-        // The GPU side copies only the pages the title wrote since its last
-        // copy (`larp_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            kind |= MEM_WRITE_WATCH;
-        }
+        // (Not write-watched: no first write to a page is then a fault, and
+        // Linux can give the memory 2 MiB pages.)
     }
     let at = match allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
         host_alloc(base, size, kind, protect, flags, alignment)
@@ -295,6 +314,9 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc: placed by the host"
         );
+    }
+    if alignment != 0 {
+        larp_loader::pedir_grandes(at as usize, size);
     }
     larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
     if on_demand {
@@ -526,10 +548,8 @@ struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>
 /// call through a null table). A view of a reserved section stays closed in
 /// both steps, so that thread faults and waits for the change to end
 /// (`larp_gpu::title_memory_remapping`), and the view is then committed.
-/// `VODKA_PAGINAS_SEGURAS=0` maps them open again.
 fn opens_views() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_gpu::under_wine() && !std::env::var("VODKA_PAGINAS_SEGURAS").is_ok_and(|v| v.trim() == "0"))
+    larp_gpu::under_wine()
 }
 
 /// The count of pages the title asks for its alias pool, 0 when not known
@@ -671,17 +691,59 @@ struct Slice {
     index: usize,
 }
 
-/// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
-struct Page {
+/// One allocation of physical pages the title still holds some of: its
+/// section and, for each page, its place in it. Page numbers follow one
+/// another (`first + index * FRAMES`), so four bytes a page do.
+struct Allocation {
     section: Arc<Section>,
-    place: Option<usize>,
+    /// [`UNPLACED`], [`FREED`] or the place.
+    places: Box<[u32]>,
+    held: usize,
+}
+
+const UNPLACED: u32 = u32::MAX;
+const FREED: u32 = u32::MAX - 1;
+
+/// The pages the title holds, by the first page number of their allocation.
+#[derive(Default)]
+struct Pages(BTreeMap<usize, Allocation>);
+
+impl Pages {
+    fn add(&mut self, first: usize, n: usize, section: Arc<Section>) {
+        self.0.insert(first, Allocation { section, places: vec![UNPLACED; n].into_boxed_slice(), held: n });
+    }
+
+    /// The allocation holding `page` and the page's index in it.
+    fn find(&self, page: usize) -> Option<(&Allocation, usize)> {
+        let (&first, a) = self.0.range(..=page).next_back()?;
+        let at = page - first;
+        let i = at / FRAMES;
+        (at.is_multiple_of(FRAMES) && *a.places.get(i)? != FREED).then_some((a, i))
+    }
+
+    fn find_mut(&mut self, page: usize) -> Option<(&mut Allocation, usize)> {
+        let (&first, a) = self.0.range_mut(..=page).next_back()?;
+        let at = page - first;
+        let i = at / FRAMES;
+        (at.is_multiple_of(FRAMES) && *a.places.get(i)? != FREED).then_some((a, i))
+    }
+
+    /// The section goes with the allocation's last page.
+    fn remove(&mut self, page: usize) {
+        let Some((a, i)) = self.find_mut(page) else { return };
+        a.places[i] = FREED;
+        a.held -= 1;
+        if a.held == 0 {
+            let first = page - i * FRAMES;
+            self.0.remove(&first);
+        }
+    }
 }
 
 #[derive(Default)]
 struct Physical {
     next_page: usize,
-    pages: HashMap<usize, Page>,
+    pages: Pages,
     /// The title's reservations that take physical pages, by base: their
     /// length ([`Physical::wanted`]).
     reservations: BTreeMap<usize, usize>,
@@ -772,22 +834,24 @@ impl Physical {
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
     fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
-        let p = self.pages.get_mut(&page)?;
-        let index = match p.place {
-            Some(index) => index,
-            None => {
-                let index = p.section.take(wanted);
-                p.place = Some(index);
+        let (a, i) = self.pages.find_mut(page)?;
+        let index = match a.places[i] {
+            UNPLACED => {
+                let index = a.section.take(wanted);
+                // A section holds under 2^32 - 2 pages (16 TiB).
+                a.places[i] = index as u32;
                 index
             }
+            place => place as usize,
         };
-        Some(Slice { section: p.section.clone(), index })
+        Some(Slice { section: a.section.clone(), index })
     }
 
     /// Where `page` lives, if it has a place yet.
     fn placed(&self, page: usize) -> Option<Slice> {
-        let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        let (a, i) = self.pages.find(page)?;
+        let place = a.places[i];
+        (place != UNPLACED).then(|| Slice { section: a.section.clone(), index: place as usize })
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -875,9 +939,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
+    physical.pages.add(first, n, section);
     for index in 0..n {
         let number = first + index * FRAMES;
-        physical.pages.insert(number, Page { section: section.clone(), place: None });
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
@@ -897,7 +961,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        physical.pages.remove(unsafe { *pages.add(i) });
     }
     1
 }
@@ -1149,15 +1213,22 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // Pages shown already where the title maps them stay out of the runs
     // (a run with one of them inside would be taken away and mapped again
     // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
-        let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
+    // Most calls are short: their answers stay on the stack.
+    let (mut few, mut many) = ([false; 64], Vec::new());
+    let shown: &mut [bool] = if n <= few.len() {
+        &mut few[..n]
+    } else {
+        many.resize(n, false);
+        &mut many
     };
+    {
+        let physical = physical();
+        for (i, shown) in shown.iter_mut().enumerate() {
+            // SAFETY: inside the title's `n` pages.
+            *shown = !clear(i)
+                && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) });
+        }
+    }
     let mut i = 0;
     while i < n {
         if shown[i] {
@@ -2318,7 +2389,7 @@ mod default_allocator_tests {
 
     #[test]
     fn a_failed_registry_reserve_records_nothing() {
-        let registry = Mutex::new(HashMap::new());
+        let registry = Mutex::new(Registry::default());
         let layout = layout(1000, 0).expect("a plain block's layout");
         let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
         assert!(!failed, "an impossible reserve fails");
@@ -2394,5 +2465,26 @@ mod open_view_tests {
         assert_eq!(XMemMapPhysicalPages(base, PAGES, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(PAGES, pages.as_ptr()), 1);
         assert_eq!(lost.load(SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod page_table_tests {
+    use super::*;
+
+    #[test]
+    fn pages_leave_one_by_one_and_the_section_with_the_last() {
+        let section = Arc::new(Section(std::ptr::null_mut(), Box::default(), 0, Mutex::default(), false, false));
+        let mut pages = Pages::default();
+        pages.add(0x100, 3, section.clone());
+        assert_eq!(pages.find(0x100 + 2 * FRAMES).map(|p| p.1), Some(2));
+        assert!(pages.find(0x100 + 3 * FRAMES).is_none() && pages.find(0x101).is_none() && pages.find(0xff).is_none());
+        pages.remove(0x100 + FRAMES);
+        pages.remove(0x100 + FRAMES);
+        assert!(pages.find(0x100 + FRAMES).is_none() && pages.find(0x100).is_some());
+        pages.remove(0x100);
+        pages.remove(0x100 + 2 * FRAMES);
+        assert!(pages.0.is_empty());
+        assert_eq!(Arc::strong_count(&section), 1);
     }
 }

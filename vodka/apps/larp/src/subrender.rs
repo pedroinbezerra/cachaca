@@ -168,9 +168,13 @@ fn cache_slot(hash: u64, len: usize) -> usize {
 type TrackCells = [AtomicU64; 6];
 type ViewKey = (usize, usize, usize);
 
+type TrackSlot = Cell<(usize, Option<&'static TrackCells>)>;
+
 thread_local! {
-    static TRACK_CACHE: [Cell<(usize, Option<&'static TrackCells>)>; TRACK_CACHE_LEN] =
-        const { [const { Cell::new((0, None)) }; TRACK_CACHE_LEN] };
+    /// Made at the thread's first use: only a recording thread past the
+    /// build's five asks, so no other thread of the process carries its
+    /// 64 KiB.
+    static TRACK_CACHE: Box<[TrackSlot]> = vec![Cell::new((0, None)); TRACK_CACHE_LEN].into_boxed_slice();
     static VIEW_CACHE: [Cell<(ViewKey, usize)>; VIEW_CACHE_LEN] =
         const { [const { Cell::new(((0, 0, 0), 0)) }; VIEW_CACHE_LEN] };
 }
@@ -1014,6 +1018,9 @@ mod tests {
     #[test]
     fn critical_path_boost_defaults_to_above_normal_and_never_lowers_or_restores_unknown() {
         assert_eq!(parse_boost_priority(None), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(chosen_boost_priority(None, true), None);
+        assert_eq!(chosen_boost_priority(None, false), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(chosen_boost_priority(Some("highest"), true), Some(THREAD_PRIORITY_HIGHEST));
         assert_eq!(parse_boost_priority(Some("garbage")), Some(THREAD_PRIORITY_ABOVE_NORMAL));
         assert_eq!(parse_boost_priority(Some("0")), None);
         assert_eq!(parse_boost_priority(Some(" off ")), None);
@@ -1443,13 +1450,13 @@ unsafe extern "C" {
 // its place: the instruction itself for a slot below five, else the same
 // on the cell `track_cell` gives. `larp_track_cell` takes the record,
 // the slot and the kind on the stack, returns the cell in rax and keeps
-// every other register and the flags; the two that clear keep the flags
-// themselves, the others stand before a `test` or a `cmp`.
+// every other register but not the flags: the two that clear, and the
+// shadow views', keep them themselves, the others stand before a `test`
+// or a `cmp`.
 std::arch::global_asm!(
     "
     .globl larp_track_cell
 larp_track_cell:
-    pushfq
     push rbp
     mov rbp, rsp
     push rcx
@@ -1466,9 +1473,9 @@ larp_track_cell:
     movups [rsp + 0x50], xmm3
     movups [rsp + 0x60], xmm4
     movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
+    mov rcx, [rbp + 32]
+    mov rdx, [rbp + 24]
+    mov r8, [rbp + 16]
     call {cell}
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
@@ -1484,12 +1491,10 @@ larp_track_cell:
     pop rdx
     pop rcx
     pop rbp
-    popfq
     ret
 
     .globl larp_shadow_view
 larp_shadow_view:
-    pushfq
     push rbp
     mov rbp, rsp
     push rcx
@@ -1506,9 +1511,9 @@ larp_shadow_view:
     movups [rsp + 0x50], xmm3
     movups [rsp + 0x60], xmm4
     movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
+    mov rcx, [rbp + 32]
+    mov rdx, [rbp + 24]
+    mov r8, [rbp + 16]
     call {view}
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
@@ -1524,7 +1529,6 @@ larp_shadow_view:
     pop rdx
     pop rcx
     pop rbp
-    popfq
     ret
 
     .globl larp_shadow_view_r12
@@ -1769,6 +1773,8 @@ unsafe extern "system" {
     fn GetCurrentThread() -> isize;
     fn GetThreadPriority(thread: isize) -> i32;
     fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    fn GetModuleHandleA(name: *const u8) -> isize;
+    fn GetProcAddress(module: isize, name: *const u8) -> usize;
     fn VirtualQuery(
         address: *const core::ffi::c_void,
         buffer: *mut MemoryBasicInformation,
@@ -2788,7 +2794,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     tasks[j] = (ptr, weight);
                 }
                 static DEP_LOG_N: AtomicU64 = AtomicU64::new(0);
-                if dep_total > 0 {
+                if dep_total > 0 && diagnostico::ligado() {
                     let n = DEP_LOG_N.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n == 5 || n == 200 || n == 2000 {
                         tracing::info!(
@@ -3002,9 +3008,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
             TLS_DYN_HOISTED.with(|c| c.set(true));
             if !head_ready {
-                DYN_UNREADY_SKIP.fetch_add(1, Ordering::Relaxed);
+                diagnostico::soma(&DYN_UNREADY_SKIP, 1);
             } else {
-                DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
+                diagnostico::soma(&DYN_HOIST_COUNT, 1);
             }
         }
     }
@@ -3491,7 +3497,7 @@ static P11_B_CALLS: AtomicU64 = AtomicU64::new(0);
 /// `larp_light_at_3f` redirects to `0x15b5120` (after depth copy + `UnlockRT`).
 #[inline(never)]
 extern "system" fn lighting_part_a2_entry(this_ptr: usize, arg_u32: u32) -> u64 {
-    PART_A2_CALLS.fetch_add(1, Ordering::Relaxed);
+    diagnostico::soma(&PART_A2_CALLS, 1);
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x015B_4AB0` is the byte-verified lighting body entry.
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x015B_4AB0) };
@@ -3504,7 +3510,7 @@ extern "system" fn lighting_part_a2_entry(this_ptr: usize, arg_u32: u32) -> u64 
 /// folding with `lighting_part_c_entry`.
 #[inline(never)]
 extern "system" fn lighting_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
-    PART_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    diagnostico::soma(&PART_B_CALLS, 1);
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x015B_4AB0` is the byte-verified lighting body entry.
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x015B_4AB0) };
@@ -3516,7 +3522,7 @@ extern "system" fn lighting_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 /// `0x15b63ab` (`LockRT(1)` + `Marker 0x4e..0x53`).
 #[inline(never)]
 extern "system" fn lighting_part_c_entry(this_ptr: usize, arg_u32: u32) -> u64 {
-    PART_C_CALLS.fetch_add(1, Ordering::Relaxed);
+    diagnostico::soma(&PART_C_CALLS, 1);
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x015B_4AB0` is the byte-verified lighting body entry.
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x015B_4AB0) };
@@ -3528,7 +3534,7 @@ extern "system" fn lighting_part_c_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 /// redirects to `0x12590b2` (`Marker 0x6d..0x6f` + Epilog).
 #[inline(never)]
 extern "system" fn p11_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
-    P11_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    diagnostico::soma(&P11_B_CALLS, 1);
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x0125_8AE0` is the byte-verified P11 body entry.
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0125_8AE0) };
@@ -4436,10 +4442,32 @@ fn parse_boost_priority(val: Option<&str>) -> Option<i32> {
     }
 }
 
+/// Whether ntdll is Wine's.
+fn on_wine() -> bool {
+    #[cfg(windows)]
+    // SAFETY: plain lookups in ntdll, always loaded.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        ntdll != 0 && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// [`parse_boost_priority`] of what was asked; asked nothing, no boost under
+/// Wine, which raises no thread of an ordinary user (`RLIMIT_NICE` 0: above
+/// normal is nice 0), so the calls before and after every part only cost
+/// their trips to the server.
+fn chosen_boost_priority(asked: Option<&str>, wine: bool) -> Option<i32> {
+    if asked.is_none() && wine { None } else { parse_boost_priority(asked) }
+}
+
 fn boost_priority() -> Option<i32> {
     static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
     *PRIORITY.get_or_init(|| {
-        let priority = parse_boost_priority(std::env::var("LARP_SUBRENDER_BOOST_PRIORITY").ok().as_deref());
+        let priority = chosen_boost_priority(std::env::var("LARP_SUBRENDER_BOOST_PRIORITY").ok().as_deref(), on_wine());
         tracing::info!(?priority, "perf: critical-path subrender priority boost (LARP_SUBRENDER_BOOST_PRIORITY)");
         priority
     })

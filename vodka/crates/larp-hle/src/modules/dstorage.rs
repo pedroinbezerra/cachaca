@@ -852,14 +852,9 @@ fn guard_reader(burst: bool, reader: usize, primaries: usize) -> bool {
 }
 
 impl ReadBoost {
-    fn for_read(burst: bool, waiting: usize, class: usize, age: Duration, stream_yield: bool, guard: bool) -> Self {
-        // Preserve the legacy opt-in thresholds and both of its helpers.
+    fn for_read(burst: bool, waiting: usize, class: usize, age: Duration, guard: bool) -> Self {
         // Queue depth alone must never put a reader above normal.
-        let urgent = if stream_yield {
-            age >= Duration::from_millis(30) || class >= 2 && age >= Duration::from_millis(10)
-        } else {
-            guard && (age >= Duration::from_millis(25) || class >= 2 && age >= Duration::from_millis(8))
-        };
+        let urgent = guard && (age >= Duration::from_millis(25) || class >= 2 && age >= Duration::from_millis(8));
         if urgent {
             Self::Urgent
         } else if burst || waiting >= 8 || age >= Duration::from_millis(4) {
@@ -895,6 +890,12 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
     } else {
         true
     }
+}
+
+/// `VODKA_AUD_10_6=0`: give the priority back after every urgent read.
+fn keep_boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_AUD_10_6").as_deref() != Ok("0"))
 }
 
 /// Run the next read of the most deserving queue.
@@ -957,7 +958,10 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         let result = execute(&job.request, job.into.as_ref());
         // Only the shared-core starvation escape ends here. On larger hosts
         // both leading primaries keep their boost through staging and landing.
+        // Without a buffer to land, the next read decides: an urgent one right
+        // after keeps the priority instead of two changes in a row.
         if !allow_above_normal && adaptive && current > base && current > THREAD_PRIORITY_NORMAL
+            && (matches!(job.into, Some(Destination::Buffer(_))) || !keep_boost())
             && set_worker_priority(base, burst)
         {
             current = base;
@@ -1108,7 +1112,7 @@ impl Lanes {
         lane.clock += size;
         // No other lane can change under the scheduler lock. The queue
         // depth before this pop is exactly one above the published depth.
-        let (remaining, stream_yield) = self.publish_pressure();
+        let remaining = self.publish_pressure();
         Some(Job {
             lane: id,
             seq,
@@ -1117,7 +1121,7 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
-            boost: ReadBoost::for_read(burst, remaining + 1, class, submitted.at.elapsed(), stream_yield, guard),
+            boost: ReadBoost::for_read(burst, remaining + 1, class, submitted.at.elapsed(), guard),
         })
     }
 
@@ -1188,7 +1192,7 @@ impl Lanes {
         batch.limit = lane.room();
         drop(batch);
         lane.flush();
-        let (waiting, _) = self.publish_pressure();
+        let waiting = self.publish_pressure();
         stats::depth(waiting);
         waiting != 0
     }
@@ -1201,21 +1205,18 @@ impl Lanes {
 
     // The scheduler lock already serializes lane fronts. Publish only scalars,
     // never call into the GPU device or take a second queue lock here.
-    // Always forward pressure. The GPU owns its publication policy and
-    // returns the legacy yield switch. The reader guard never enables shedding.
-    fn publish_pressure(&self) -> (usize, bool) {
+    // Always forward pressure. The GPU owns its publication policy.
+    fn publish_pressure(&self) -> usize {
         let mut waiting = 0;
         let mut oldest = None;
-        let mut urgent = false;
         for lane in self.lanes.values() {
             if let Some((_, _, submitted, _)) = lane.reads.front() {
                 waiting += lane.reads.len();
                 oldest = Some(submitted.at.min(oldest.unwrap_or(submitted.at)));
-                urgent |= lane.class >= 2;
             }
         }
-        let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
-        (waiting, enabled)
+        larp_gpu::list::update_dstorage_pressure(waiting, oldest);
+        waiting
     }
 }
 
@@ -1402,6 +1403,43 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    /// Counts the read as a writer of its destination for as long as the
+    /// request lives: queued, running, or dropped unrun.
+    _writing: Writing,
+}
+
+/// Reads alive per 64 KiB page of title memory they write, the pages folded
+/// on a fixed table. Zero proves that no read writes a page; anything else
+/// may be another page's, or a read just finished, and is asked exactly.
+static WRITERS: [AtomicU32; 1 << 14] = [const { AtomicU32::new(0) }; 1 << 14];
+
+/// The counts of the pages `[at, at + len)` touches, each once.
+fn writers(at: usize, len: usize) -> impl Iterator<Item = &'static AtomicU32> {
+    let first = at >> 16;
+    let last = at.saturating_add(len.max(1) - 1) >> 16;
+    (0..(last - first + 1).min(WRITERS.len())).map(move |i| &WRITERS[(first + i) % WRITERS.len()])
+}
+
+/// One read's part in [`WRITERS`]: taken back by its drop, on every way a
+/// request ends (run, failed, its queue closed).
+struct Writing(Option<(usize, usize)>);
+
+impl Writing {
+    fn new(range: Option<(usize, usize)>) -> Self {
+        if let Some((at, len)) = range {
+            writers(at, len).for_each(|n| _ = n.fetch_add(1, Ordering::Relaxed));
+        }
+        Self(range)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if let Some((at, len)) = self.0 {
+            // Release: who sees the zero sees the bytes the read wrote.
+            writers(at, len).for_each(|n| _ = n.fetch_sub(1, Ordering::Release));
+        }
+    }
 }
 
 impl QueuedRequest {
@@ -1409,7 +1447,8 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        let _writing = Writing::new(request.address_destination());
+        Self { request, _writing }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1441,6 +1480,10 @@ impl std::ops::Deref for QueuedRequest {
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    // Nearly every ask ends here, with no lock and no walk of the queues.
+    if writers(at, len).all(|n| n.load(Ordering::Acquire) == 0) {
+        return false;
+    }
     let Some(scheduler) = scheduler() else {
         return false;
     };
@@ -1766,6 +1809,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         } else {
             None
         };
+        if na_zona(request, into, size) {
+            return stats::timed(Phase::Write, || {
+                write_zone(request, size, || {
+                    if let Some(data) = &bytes {
+                        return Ok(Arc::new(data.to_vec()));
+                    }
+                    Ok(Arc::new(read_source(request)?.to_vec()))
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "copying"));
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes {
@@ -1780,6 +1835,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let miss = match inflate_cache::lookup(request) {
         inflate_cache::Lookup::Hit(bytes) => {
+            if na_zona(request, into, size) {
+                stats::timed(Phase::Write, || write_zone(request, size, || Ok(bytes)))?;
+                return Ok(Served::Decoded);
+            }
             let entry = inflate_cache::Entry::Decoded(bytes);
             return write_decoded(request, into, None, |out| entry.fill(request, out));
         }
@@ -1801,6 +1860,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         }
         let n = bytes.len().min(size);
         stats::timed(Phase::Write, || {
+            if na_zona(request, into, size) {
+                return write_zone(request, size, || Ok(Arc::new(bytes[..n].to_vec())));
+            }
             into_destination(request, into, size, |out| {
                 out[..n].copy_from_slice(&bytes[..n]);
                 Ok(n)
@@ -1813,11 +1875,51 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let source = unpacked_source(request, bc)?;
     if let Some(miss) = miss {
+        if !miss.retem() {
+            // A buffer of the layer's own: decoded straight into it. A
+            // failure replays on it, and `landed(false)` discards it whole.
+            if matches!(into, Some(Destination::Buffer(_))) {
+                return write_decoded(request, into, wanted, move |out| {
+                    inflate(&source, out).or_else(|_| inflate_cache::Entry::Replay(source).fill(request, out))
+                });
+            }
+            // The card's memory: decoded in RAM (never read back from it)
+            // into the very vector that `atalho` keeps.
+            if na_zona(request, into, size) {
+                let mut kept = None;
+                stats::timed(Phase::Write, || {
+                    write_zone(request, size, || {
+                        let mut data = Vec::new();
+                        data.try_reserve_exact(size)
+                            .map_err(|_| fail(E_OUTOFMEMORY, "allocating zlib output"))?;
+                        if inflate_cache::inflate_uninit(&source, &mut data, size).is_err() {
+                            data.clear();
+                            data.resize(size, 0);
+                            let n = inflate_cache::Entry::Replay(source).fill(request, &mut data)?;
+                            data.truncate(n);
+                        }
+                        if let Some(wanted) = &wanted {
+                            kept = stats::timed(Phase::Store, || wanted.keep(&data));
+                        }
+                        Ok(Arc::new(data))
+                    })
+                })?;
+                if let (Some(wanted), Some(kept)) = (wanted, kept) {
+                    wanted.put(kept);
+                }
+                return Ok(Served::Decoded);
+            }
+        }
         let entry = miss.serve(request, source)?;
         if let inflate_cache::Entry::Decoded(bytes) = &entry {
             // The RAM cache already owns the verified prefix. Give the
             // disk writer a share only after the destination succeeded.
-            let result = write_decoded(request, into, None, |out| entry.fill(request, out))?;
+            let result = if na_zona(request, into, size) {
+                stats::timed(Phase::Write, || write_zone(request, size, || Ok(Arc::clone(bytes))))?;
+                Served::Decoded
+            } else {
+                write_decoded(request, into, None, |out| entry.fill(request, out))?
+            };
             if let Some(store) = wanted
                 && let Some(kept) = stats::timed(Phase::Store, || store.keep_shared(bytes))
             {
@@ -2186,6 +2288,16 @@ fn into_destination(
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
     }
+    if na_zona(request, into, len) {
+        // Decoders read back what they wrote, which is slow in the card's
+        // memory: decoded in RAM, copied once.
+        return write_zone(request, len, || {
+            let mut bytes = vec![0; len];
+            let n = fill(&mut bytes)?;
+            bytes.truncate(n);
+            Ok(Arc::new(bytes))
+        });
+    }
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
     // faults into the guard instead of failing the write.
@@ -2202,6 +2314,33 @@ fn into_destination(
     #[cfg(test)]
     inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));
     done.map(drop)
+}
+
+/// Whether the destination's first `len` bytes are the card's own memory.
+fn na_zona(request: &Request, into: Option<&Destination>, len: usize) -> bool {
+    matches!(into, Some(Destination::Title))
+        && len != 0
+        && larp_gpu::atalho::dentro(request.destination as usize, len)
+}
+
+/// Writes what `bytes` produces (at most `len`, in RAM) to a destination in
+/// the card's memory ([`na_zona`]): whoever already has the bytes hands them
+/// over, with no zeroed vector and copy in between.
+fn write_zone(
+    request: &Request,
+    len: usize,
+    bytes: impl FnOnce() -> Result<Arc<Vec<u8>>, HRESULT>,
+) -> Result<(), HRESULT> {
+    let destino = request.destination as usize;
+    larp_gpu::kernel_write_begins(destino, len);
+    let done = bytes().map(|bytes| {
+        debug_assert!(bytes.len() <= len);
+        // SAFETY: the title's destination holds `destination_size` bytes, at
+        // least `len`, and nothing else writes it until completion.
+        unsafe { larp_gpu::atalho::grava(destino, bytes) }
+    });
+    larp_gpu::kernel_wrote(destino, len);
+    done
 }
 
 /// Zeroes `out` from `written` on (nothing when the bytes written fill it).
@@ -2537,7 +2676,7 @@ mod queue_tests {
             for reader in 0..4 {
                 let burst = reader >= 2;
                 let guard = guard_reader(burst, reader, 2);
-                let boost = ReadBoost::for_read(burst, 32, class, age, false, guard);
+                let boost = ReadBoost::for_read(burst, 32, class, age, guard);
                 assert_eq!(boost == ReadBoost::Urgent, urgent && matches!(reader, 0 | 2));
                 let base = if burst { -1 } else { 0 };
                 let expected = base + i32::from(urgent && matches!(reader, 0 | 2));
@@ -2545,9 +2684,8 @@ mod queue_tests {
                 assert_eq!(active_priority(base, burst, false, boost, false, reader), base);
             }
         }
-        assert_eq!(ReadBoost::for_read(false, 1, 3, Duration::ZERO, false, true), ReadBoost::None);
-        assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::ZERO, false, true), ReadBoost::Normal);
-        assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::from_millis(8), true, true), ReadBoost::Normal);
+        assert_eq!(ReadBoost::for_read(false, 1, 3, Duration::ZERO, true), ReadBoost::None);
+        assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::ZERO, true), ReadBoost::Normal);
     }
 
     #[test]
@@ -2563,20 +2701,6 @@ mod queue_tests {
             let job = lanes.start_for(burst, guard_reader(burst, reader, 2), &Condvar::new()).unwrap();
             assert_eq!(job.boost, ReadBoost::Urgent);
             lanes.finish(&job, Ok(()));
-        }
-    }
-
-    #[test]
-    fn only_the_first_primary_escapes_starvation_on_shared_cores() {
-        for (class, ms, urgent) in [(1, 5, false), (1, 29, false), (1, 30, true),
-            (2, 9, false), (2, 10, true), (3, 12, true), (0, 35, true)]
-        {
-            let boost = ReadBoost::for_read(false, 32, class, Duration::from_millis(ms), true, false);
-            assert_eq!(boost == ReadBoost::Urgent, urgent);
-            assert_eq!(active_priority(0, false, true, boost, false, 0), i32::from(urgent));
-            assert_eq!(active_priority(0, false, true, boost, false, 1), 0);
-            assert_eq!(active_priority(-1, true, true, boost, false, 2), if urgent { 0 } else { -1 });
-            assert_eq!(active_priority(-1, false, false, boost, false, 0), -1);
         }
     }
 
@@ -2599,7 +2723,7 @@ mod queue_tests {
     #[test]
     fn disabling_both_policies_keeps_only_the_original_large_host_boost() {
         for (class, ms) in [(1, 30), (2, 10), (3, 40)] {
-            let boost = ReadBoost::for_read(false, 1, class, Duration::from_millis(ms), false, false);
+            let boost = ReadBoost::for_read(false, 1, class, Duration::from_millis(ms), false);
             assert_eq!(boost, ReadBoost::Normal);
             for reader in 0..3 {
                 assert_eq!(active_priority(0, false, true, boost, false, reader), 0);
@@ -2687,6 +2811,28 @@ mod queue_tests {
         assert!(!in_flight(&scheduler.lock(), 0x2000, 0x4000));
     }
 
+    #[test]
+    fn a_read_counts_as_a_writer_until_it_is_dropped() {
+        // Pages no other test names, as the counts are the process's.
+        const AT: usize = 0x7a3_1234_0000;
+        let count = |at: usize| writers(at, 1).map(|n| n.load(Ordering::Acquire)).sum::<u32>();
+        let read = |at: usize, size: u32, options: u64| {
+            QueuedRequest::new(Request { destination: at as *mut c_void, ..test_req(size, options) })
+        };
+        let across = read(AT + 0xffff, 2, 0);
+        let same = read(AT, 0x10000, 0);
+        let empty = read(AT + 0x20000, 0, 0);
+        let pages = read(AT + 0x30000, 64, PAGE_DESTINATION);
+        assert_eq!([0, 1, 2, 3].map(|i| count(AT + (i << 16))), [2, 1, 1, 0]);
+        drop(across);
+        assert_eq!([0, 1, 2, 3].map(|i| count(AT + (i << 16))), [1, 0, 1, 0]);
+        drop((same, empty, pages));
+        assert!(writers(AT, 4 << 16).all(|n| n.load(Ordering::Acquire) == 0));
+        // A range past the table, or past the end of memory, names each count once.
+        assert_eq!(writers(AT, usize::MAX).count(), WRITERS.len());
+        assert_eq!(writers(usize::MAX, usize::MAX).count(), 1);
+    }
+
     fn compare_destination_scans(lanes: &Lanes) {
         let probes = (0..100).map(|i| (i * 256, 0)).chain([
             (0, usize::MAX), (1, 255), (255, 2), (4097, 1), (0x10000, 64),
@@ -2706,6 +2852,8 @@ mod queue_tests {
                     || lane.running.values().any(|&d| meets(d))
             });
             assert_eq!(in_flight(lanes, at, len), expected, "at={at} len={len}");
+            // The counts may say yes for nothing, never no for a read alive.
+            assert!(!expected || writers(at, len).any(|n| n.load(Ordering::Acquire) != 0), "at={at} len={len}");
         }
     }
 

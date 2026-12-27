@@ -114,9 +114,9 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
-    let waiting = std::time::Instant::now();
+    let waiting = diagnostico::Relogio::agora();
     let one = lock(&RELEASING);
-    RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    diagnostico::soma(&RELEASE_WAITED[by as usize], waiting.elapsed().as_micros() as u64);
     one
 }
 
@@ -170,13 +170,15 @@ fn watch_values() {
             })
         });
         if met {
-            static SEEN: AtomicU64 = AtomicU64::new(0);
-            let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-            if seen <= 4 || seen.is_power_of_two() {
-                tracing::debug!(
-                    times = seen,
-                    "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
-                );
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                static SEEN: AtomicU64 = AtomicU64::new(0);
+                let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+                if seen <= 4 || seen.is_power_of_two() {
+                    tracing::debug!(
+                        times = seen,
+                        "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
+                    );
+                }
             }
             release_held(false, Releaser::Watcher);
         }
@@ -261,7 +263,7 @@ impl ThinBatch<'_> {
         }
         let order = lock(&self.queue.order);
         if crate::submitahead::on() {
-            let began = std::time::Instant::now();
+            let began = diagnostico::Relogio::agora();
             let ahead = Ahead::take(std::ptr::from_ref(self.queue).cast_mut().cast(), lists);
             self.order = Some(order);
             crate::submitahead::push_lists(ahead, began);
@@ -307,7 +309,7 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
     };
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
     if crate::submitahead::on() {
-        let began = std::time::Instant::now();
+        let began = diagnostico::Relogio::agora();
         // The first `sent` were detached already, whichever way they went.
         let ahead = Ahead::take(this, &lists[sent..]);
         crate::submitahead::push_lists(ahead, began);
@@ -361,7 +363,7 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
-        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+        if tracing::enabled!(tracing::Level::DEBUG) && SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
                 kind = queue(this).kind,
                 lists = lists.len(),
@@ -885,7 +887,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
-    crate::alternar::submits();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -1067,7 +1068,7 @@ fn wait_now(this: This, fence: This, value: u64) {
         };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
-            if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+            if tracing::enabled!(tracing::Level::DEBUG) && SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::debug!(
                     kind = queue(this).kind,
                     now,

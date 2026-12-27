@@ -869,6 +869,13 @@ impl Layout {
         }
 
         if m.tail.is_some() {
+            // A column depends only on x: worked out once for every row.
+            // (No tail mip is wider than this; a wider one computes each.)
+            let mut columns = [0u64; 256];
+            let known = (m.width as usize).min(columns.len());
+            for (x, column) in columns[..known].iter_mut().enumerate() {
+                *column = self.column(m, x as u32);
+            }
             // Use the same coordinates as offset() for mips sharing the tail block.
             for z in 0..depth {
                 let (s, inner) = self.split(first + z);
@@ -878,7 +885,8 @@ impl Layout {
                     let tiled_row = base + self.row(m, y, inner);
                     let linear_row = linear_z + y as usize * row_pitch;
                     for x in 0..m.width {
-                        let tiled = (tiled_row + self.column(m, x)) as usize;
+                        let column = if (x as usize) < known { columns[x as usize] } else { self.column(m, x) };
+                        let tiled = (tiled_row + column) as usize;
                         copy_run::<DETILE>(src, dst, tiled, linear_row + x as usize * n, n);
                     }
                 }

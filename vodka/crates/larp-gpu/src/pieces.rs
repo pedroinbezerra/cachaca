@@ -206,12 +206,54 @@ pub fn open(base: usize, len: usize) {
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    zona();
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
         slots,
         "pieces: buffers of streamed memory are named by addresses in this range"
     );
+}
+
+/// The addresses of the zone that is the card's memory (`crate::atalho`),
+/// at its offset in the arena.
+fn zona() -> Option<(u64, u64)> {
+    let (em, n) = crate::atalho::faixa(crate::pager::arena_base(), RANGE[0].load(Relaxed))?;
+    (em % LARGE == RANGE[0].load(Relaxed) % LARGE && em + n <= RANGE[0].load(Relaxed) + RANGE[1].load(Relaxed)).then_some((em, n))
+}
+
+/// The host copy objects of the zone's buffers, smaller than the slots of
+/// [`SHADOWS`]: by their place in the zone.
+static DA_ZONA: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+
+/// A buffer in the zone's places `i..i + n`, whose first address is `start`:
+/// found as a large buffer of pieces is.
+pub(crate) fn da_zona(i: usize, n: usize, start: u64, buffer: &ID3D12Resource) {
+    let len = (n * crate::atalho::BLOCO) as u64;
+    let shadow = Arc::new(Shadow::pieces(buffer.clone(), start, len));
+    {
+        let mut todos = DA_ZONA.write().unwrap_or_else(|e| e.into_inner());
+        if todos.len() < i + n {
+            todos.resize(i + n, None);
+        }
+        todos[i..i + n].fill(Some(shadow));
+    }
+    crate::descriptor::stage::changed(start, start + len);
+}
+
+/// The buffer in the zone's places `i..i + n` goes back to the card: nothing
+/// finds it from now on. The copy, for the caller to hold while the card may
+/// read it.
+pub(crate) fn sai_da_zona(i: usize, n: usize, start: u64) -> Option<Arc<Shadow>> {
+    let saiu = {
+        let mut todos = DA_ZONA.write().unwrap_or_else(|e| e.into_inner());
+        let meus = todos.get_mut(i..i + n)?;
+        let saiu = meus[0].take();
+        meus.fill(None);
+        saiu
+    };
+    crate::descriptor::stage::changed(start, start + (n * crate::atalho::BLOCO) as u64);
+    saiu
 }
 
 /// The address range could not be reserved: no buffer gets a piece (said).
@@ -235,8 +277,11 @@ pub fn holds(at: u64, len: u64) -> bool {
 /// a vertex buffer (`gbuf_vertex_buffer_create`; in the arena, a vertex
 /// copy's). Set by the front end before the title runs.
 static CLASSES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+/// The class of the instance lists, which the title reads every frame.
+static INSTANCES: AtomicUsize = AtomicUsize::new(0);
 
-pub fn classes(placed: usize, vertex: usize) {
+pub fn classes(placed: usize, vertex: usize, instances: usize) {
+    INSTANCES.store(instances, Relaxed);
     CLASSES[0].store(placed, Relaxed);
     CLASSES[1].store(vertex, Relaxed);
 }
@@ -523,6 +568,9 @@ impl State {
     fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
+            if let Some((em, n)) = zona() {
+                self.taken[slot_of(em) as usize..slot_of(em + n - 1) as usize + 1].fill(true);
+            }
         }
         let Some(slot) = self.free_slots(slots) else {
             add(NO_SLOT, 1);
@@ -915,6 +963,27 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
+    // Already in the card's memory: its address there is a sum. Only a
+    // constant view needs more than the 16 bytes every buffer is on.
+    if let Some(address) = crate::atalho::na_placa(system)
+        && crate::atalho::dentro(system, len.max(1))
+        && (bind & 4 == 0 || address % UNIT == 0)
+        && address % 16 == 0
+    {
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        if let Some(&old) = s.by_object.get(&object) {
+            s.release(old);
+            add(REMADE, 1);
+        }
+        // The title's threads read these every frame (instance lists walked
+        // for culling); no other class is read again.
+        if vtable != 0 && vtable == INSTANCES.load(Relaxed) {
+            crate::atalho::jogo_rele(system, len);
+        }
+        add(MADE + kind as usize, 1);
+        return Some(address);
+    }
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let (address, id) = {
         let mut g = state();
@@ -1031,7 +1100,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if crate::atalho::dentro(system, len) {
+        crate::atalho::le_em(system, into);
+    } else if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
     let g = state();
@@ -1401,6 +1472,9 @@ pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
+    if let Some(address) = crate::atalho::na_placa(system) {
+        crate::descriptor::stage::left(address, address + len.max(1) as u64);
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     for address in s.take_for_release(system, system + len.max(1)) {
@@ -1646,7 +1720,11 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let (todos, i) = match crate::atalho::bloco_de(address) {
+        Some(i) => (&DA_ZONA, i),
+        None => (&SHADOWS, slot_of(address) as usize),
+    };
+    let shadow = todos.read().unwrap_or_else(|e| e.into_inner()).get(i)?.clone();
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
@@ -1677,6 +1755,9 @@ pub(crate) fn arena_asked(address: u64, at: &'static std::panic::Location<'stati
 pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
+    }
+    if let Some(at) = crate::atalho::no_jogo(address) {
+        return Some(at as u64);
     }
     let g = state();
     let (a, p) = g.as_ref()?.at(address)?;
@@ -1711,6 +1792,9 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
+    if let Some(at) = crate::atalho::no_jogo(at) {
+        return at as u64;
+    }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
@@ -1730,6 +1814,9 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
+    if let Some(at) = crate::atalho::no_jogo(at) {
+        return (!crate::atalho::placa_escreveu(at, len as usize)).then_some(at as u64);
+    }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
@@ -1747,6 +1834,10 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
+    if let Some(at) = crate::atalho::no_jogo(address) {
+        crate::atalho::placa_escreve(at, len as usize);
+        return;
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     let Some(a) = s.at(address).map(|(a, _)| *a) else {

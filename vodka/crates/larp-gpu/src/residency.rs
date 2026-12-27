@@ -64,7 +64,10 @@ fn paging() -> std::sync::MutexGuard<'static, Paging> {
 /// publication. Older drivers keep the resident creation path.
 pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
     let paging = DEVICE.get_or_init(|| {
-        if !crate::perf_flags::async_resident() {
+        // (The layer's own engine has everything on the card as it is made:
+        // its enqueue only signals, and a texture would pay the locks, a
+        // fence and a wait of the next submission for that.)
+        if crate::motor::vulkan() || !crate::perf_flags::async_resident() {
             return None;
         }
         device
@@ -100,7 +103,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
             Ok(fence) => PagingFence { fence, value: 0 },
             Err(_) => {
-                ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                diagnostico::soma(&ASYNC_COUNTS[1], 1);
                 return false;
             }
         },
@@ -112,7 +115,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     let mut p = paging();
     if let Err(e) = asked {
         p.free.push(f);
-        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        diagnostico::soma(&ASYNC_COUNTS[1], 1);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::info!(error = %e, "residency: EnqueueMakeResident refused; that texture made resident at its creation (said once)");
@@ -128,7 +131,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     TIMING[T_PEAK_PENDING].fetch_max(p.pending.len() as u64, Ordering::Relaxed);
-    ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    diagnostico::soma(&ASYNC_COUNTS[0], 1);
     true
 }
 
@@ -184,8 +187,8 @@ fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let started = std::time::Instant::now();
-    TIMING[T_GATE_BUSY].fetch_add(1, Ordering::Relaxed);
+    let started = diagnostico::Relogio::agora();
+    diagnostico::soma(&TIMING[T_GATE_BUSY], 1);
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
@@ -198,7 +201,7 @@ fn gate(queue: &ID3D12CommandQueue) {
         };
         match wait_once(&mut e.waited, key, &e.fence, e.value, &mut fallback, submit) {
             Ok(true) => {
-                ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                diagnostico::soma(&ASYNC_COUNTS[3], 1);
             }
             Ok(false) => {}
             Err(err) => {
@@ -234,21 +237,21 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
             .map(|e| (e.fence.clone(), e.value))
     };
     if let Some((fence, value)) = wait {
-        ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        diagnostico::soma(&ASYNC_COUNTS[2], 1);
         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
         wait_for(&fence, value);
     }
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
-    let started = std::time::Instant::now();
+    let started = diagnostico::Relogio::agora();
     wait_for_untimed(fence, value);
     record_elapsed(&TIMING, T_CPU_WAIT_US, started.elapsed(), crate::host::note_hitch_us);
 }
 
 fn record_elapsed(timing: &[AtomicU64; 4], slot: usize, elapsed: std::time::Duration, note: impl FnOnce(usize, u64)) {
     let us = elapsed.as_micros() as u64;
-    timing[slot].fetch_add(us, Ordering::Relaxed);
+    diagnostico::soma(&timing[slot], us);
     if slot == T_CPU_WAIT_US {
         note(crate::host::HITCH_RESIDENCY, us);
     }

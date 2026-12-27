@@ -253,10 +253,21 @@ fn logical_buttons(physical: u32, swapped: bool) -> u32 {
     (physical & !0b110) | ((physical & 0b010) << 1) | ((physical & 0b100) >> 1)
 }
 
-/// Whether the user swapped the primary and secondary mouse buttons.
+/// Whether the user swapped the primary and secondary mouse buttons. It is
+/// asked at most once a second: the setting all but never changes.
 fn buttons_swapped() -> bool {
-    // SAFETY: plain Win32 query with no arguments to validate.
-    unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) != 0 }
+    /// The answer in bit 0, the time it was asked above it.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: plain Win32 queries with no arguments to validate.
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let last = LAST.load(Relaxed);
+    if last != 0 && now.saturating_sub(last >> 1) < 1000 {
+        return last & 1 != 0;
+    }
+    // SAFETY: as above.
+    let swapped = unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) != 0 };
+    LAST.store(now << 1 | u64::from(swapped), Relaxed);
+    swapped
 }
 
 /// Whether the OS reports logical button `vk` (`1..=6`) down right now.
@@ -1253,7 +1264,14 @@ struct BindingWatch {
     pending: bool,
 }
 
+/// The longest the file goes unread with its date and size unchanged.
+const BINDINGS_REREAD: Duration = Duration::from_secs(5);
+
 impl BindingWatch {
+    fn wants(&self, revision: u64, moved: bool, since_read: Duration) -> bool {
+        moved || self.pending || revision != self.revision || since_read >= BINDINGS_REREAD
+    }
+
     fn observe(&mut self, revision: u64, text: Option<String>) -> Option<&str> {
         // A new revision restarts the debounce.
         if revision != self.revision || text != self.previous {
@@ -1275,9 +1293,21 @@ fn watch_bindings() {
         let Some(live) = store() else { return };
         let path = &live.path;
         let mut watch = BindingWatch::default();
+        let mut stamp = None;
+        let mut read_at = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(300));
             let revision = CONFIG_REV.load(Acquire);
+            // The text is read when the date or size moved, while a change
+            // waits to be confirmed, and now and then for an edit that
+            // moved neither.
+            let seen = std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()));
+            let moved = seen.is_none() || seen != stamp;
+            if !watch.wants(revision, moved, read_at.elapsed()) {
+                continue;
+            }
+            stamp = seen;
+            read_at = Instant::now();
             let Some(text) = watch.observe(revision, std::fs::read_to_string(path).ok()) else {
                 continue;
             };
@@ -2067,11 +2097,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let b = load_bindings()?;
     let b = b.as_ref();
     let mut m = mouse();
-    // SAFETY: plain Win32 queries.
-    let hwnd = unsafe { wm::GetForegroundWindow() };
-    let mut pid = 0;
-    unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
-    if hwnd.is_null() || pid != std::process::id() {
+    let (window, ours) = super::host::foreground();
+    let hwnd = window as *mut std::ffi::c_void;
+    if hwnd.is_null() || !ours {
         crate::mouselook::set_captured(hwnd, false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);

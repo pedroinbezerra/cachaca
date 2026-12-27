@@ -375,6 +375,8 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    /// [`is_playstation_name`] of `name`, asked once.
+    is_playstation: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
@@ -543,6 +545,7 @@ impl Thread<'_> {
                 id,
                 gamepad,
                 name,
+                is_playstation,
                 raw,
                 rumble: None,
             });
@@ -571,7 +574,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
-                    is_playstation: is_playstation_name(&pad.name),
+                    is_playstation: pad.is_playstation,
                 });
             }
         }

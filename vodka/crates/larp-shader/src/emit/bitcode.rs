@@ -357,6 +357,9 @@ pub(crate) struct Module {
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.
     class_inputs: Vec<V>,
+    /// Where the lowerer reads the user-data dword the host sets to 0 (`USER_ZERO`): the
+    /// row and the column, for `opt` to know a row it is added to as fixed.
+    user_zero: Option<(u32, u32)>,
 }
 
 impl Module {
@@ -610,6 +613,10 @@ impl Module {
                 mark(v, cone, &mut work);
             });
         }
+    }
+
+    pub fn set_user_zero(&mut self, row: u32, column: u32) {
+        self.user_zero = Some((row, column));
     }
 
     /// Enables safe non-strict `fmul + fadd -> FMad` contraction in

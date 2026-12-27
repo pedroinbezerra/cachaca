@@ -44,7 +44,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use diagnostico::Relogio;
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
@@ -55,16 +55,9 @@ fn opted_value(v: &str) -> bool {
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether a submission made now is handed to the worker: for good, or in
-/// the stretches of a comparison that hand them over. May change between
-/// two calls: what is sent without the worker drains it first.
+/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 #[inline]
 pub(crate) fn on() -> bool {
-    always() || (crate::alternar::hands_over() && crate::host::late())
-}
-
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
-fn always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
@@ -92,7 +85,7 @@ enum Work {
 
 /// Pending calls in FIFO order, plus monotonic pushed/done counters.
 struct Line {
-    queue: VecDeque<(Work, Instant)>,
+    queue: VecDeque<(Work, Relogio)>,
     pushed: u64,
     done: u64,
 }
@@ -158,7 +151,7 @@ const LATE_US: u64 = 8_000;
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn add(i: usize, n: u64) {
-    STATS[i].fetch_add(n, Relaxed);
+    diagnostico::soma(&STATS[i], n);
 }
 
 /// Spawns `larp-submit-ahead` once; returns false if spawning failed (calls run inline).
@@ -181,23 +174,23 @@ fn push(work: Work) {
     }
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
-        let began = Instant::now();
+        let began = Relogio::agora();
         while line.queue.len() >= MOST_QUEUED {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
         add(FULL, 1);
         add(FULL_US, began.elapsed().as_micros() as u64);
     }
-    line.queue.push_back((work, Instant::now()));
+    line.queue.push_back((work, Relogio::agora()));
     line.pushed += 1;
     PUSHED.store(line.pushed, SeqCst);
-    STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    diagnostico::maior(&STATS[QUEUED_MOST], line.queue.len() as u64);
     drop(line);
     GIVEN.notify_one();
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
-pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
+pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Relogio) {
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
     push(Work::Lists(ahead));
@@ -220,7 +213,7 @@ pub(crate) fn drain(why: Drain) {
 }
 
 fn wait_all(why: Drain) {
-    let began = Instant::now();
+    let began = Relogio::agora();
     let mut line = lock();
     let target = line.pushed;
     if line.done >= target {
@@ -263,11 +256,11 @@ fn worker() {
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
         add(DELAY_US, delay);
-        STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
+        diagnostico::maior(&STATS[DELAY_MOST_US], delay);
         if delay > LATE_US {
             add(LATE, 1);
         }
-        let began = Instant::now();
+        let began = Relogio::agora();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");

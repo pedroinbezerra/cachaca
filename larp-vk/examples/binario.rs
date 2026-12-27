@@ -34,7 +34,7 @@ fn rele(b: &Base, v: &[Vec<Parte>]) -> [u32; 4] {
 }
 fn grava(f: &str, v: &[Vec<Parte>]) {
     let mut o = Vec::new();
-    let mut n = |o: &mut Vec<u8>, x: usize| o.extend((x as u32).to_le_bytes());
+    let n = |o: &mut Vec<u8>, x: usize| o.extend((x as u32).to_le_bytes());
     n(&mut o, v.len());
     for r in v {
         n(&mut o, r.len());

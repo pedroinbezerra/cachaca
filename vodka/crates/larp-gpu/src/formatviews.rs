@@ -11,7 +11,9 @@
 
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::AtomicU64;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
 
@@ -106,11 +108,11 @@ const COUNTS: usize = 14;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 pub(crate) fn add(n: N, by: u64) {
-    COUNT[n as usize].fetch_add(by, Relaxed);
+    diagnostico::soma(&COUNT[n as usize], by);
 }
 
 pub(crate) fn sub(n: N, by: u64) {
-    COUNT[n as usize].fetch_sub(by, Relaxed);
+    diagnostico::tira(&COUNT[n as usize], by);
 }
 
 /// The programs of [`N::Both`] commands, the first 16, with their counts.

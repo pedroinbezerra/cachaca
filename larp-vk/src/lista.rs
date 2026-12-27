@@ -106,10 +106,12 @@ pub struct Lista<'b> {
     imagens: Vec<vk::ImageMemoryBarrier2<'static>>,
     limpezas: Vec<Limpeza>,
     /// Estruturas de raios que vão juntas; as esperas guardadas vêm depois delas.
-    pub(crate) obras: Vec<crate::raios::Obra>,
+    pub(crate) obras: crate::raios::Obras,
     /// Imagens escritas como alvo desde a última espera por elas.
     escritos: [u64; 24],
     nx: usize,
+    /// Os buffers dos últimos blocos de constantes.
+    vistos: [crate::raiz::Visto; 8],
     conta: crate::relogio::Conta,
 }
 // SAFETY: os ponteiros das barreiras guardadas são sempre nulos.
@@ -135,7 +137,7 @@ impl<'b> Lista<'b> {
             heaps: [0; 2], heaps_sujos: false, vistas: Default::default(), recortes: Default::default(), quantas: (0, 0), vistas_sujas: true,
             topo: (vk::PrimitiveTopology::TRIANGLE_LIST, false), topo_posta: None, com_malha: false, pendente: false,
             constantes: [1f32.to_bits(); 4], referencia: 0, fundo: [0f32.to_bits(), 1f32.to_bits()],
-            esperas: [NADA; 8], ne: 0, imagens: Vec::new(), limpezas: Vec::new(), obras: Vec::new(), escritos: [0; 24], nx: 0, conta: Default::default(),
+            esperas: [NADA; 8], ne: 0, imagens: Vec::new(), limpezas: Vec::new(), obras: Default::default(), escritos: [0; 24], nx: 0, vistos: Default::default(), conta: Default::default(),
         }
     }
     /// # Safety
@@ -317,23 +319,28 @@ impl<'b> Lista<'b> {
         // O Vulkan quer tantos recortes quantos viewports, e nenhum viewport
         // vazio: o que falta, ou é vazio, não desenha.
         let n = self.quantas.0.max(1);
-        let (mut v, mut r) = (self.vistas, self.recortes);
+        // Só as `n` primeiras são preparadas.
+        let mut v = [MaybeUninit::<vk::Viewport>::uninit(); 16];
+        let mut r = [MaybeUninit::<vk::Rect2D>::uninit(); 16];
         for i in 0..n {
-            let some = i >= self.quantas.0 || i >= self.quantas.1 || v[i].width <= 0. || v[i].height <= 0.;
+            let (v, r) = (v[i].write(self.vistas[i]), r[i].write(self.recortes[i]));
+            let some = i >= self.quantas.0 || i >= self.quantas.1 || v.width <= 0. || v.height <= 0.;
             if some {
-                r[i] = vk::Rect2D::default();
-                v[i] = vk::Viewport { width: 1., height: 1., ..Default::default() };
+                *r = vk::Rect2D::default();
+                *v = vk::Viewport { width: 1., height: 1., ..Default::default() };
             }
-            v[i].y += v[i].height;
-            v[i].height = -v[i].height;
+            v.y += v.height;
+            v.height = -v.height;
         }
+        // SAFETY: as `n` primeiras foram escritas (`n` de 1 a 16).
+        let (v, r) = unsafe { (std::slice::from_raw_parts(v.as_ptr().cast::<vk::Viewport>(), n), std::slice::from_raw_parts_mut(r.as_mut_ptr().cast::<vk::Rect2D>(), n)) };
         // SAFETY: lista aberta.
         unsafe {
-            self.b.dev.cmd_set_viewport_with_count(self.c, &v[..n]);
+            self.b.dev.cmd_set_viewport_with_count(self.c, v);
             if crate::relogio::sem_pixels() {
                 r.iter_mut().for_each(|r| r.extent = vk::Extent2D { width: r.extent.width.min(1), height: r.extent.height.min(1) });
             }
-            self.b.dev.cmd_set_scissor_with_count(self.c, &r[..n]);
+            self.b.dev.cmd_set_scissor_with_count(self.c, r);
         }
     }
 
@@ -370,7 +377,7 @@ impl<'b> Lista<'b> {
         self.ne != 0 || !self.imagens.is_empty() || !self.limpezas.is_empty()
     }
     pub(crate) fn guarda_obra(&mut self, o: crate::raios::Obra) {
-        self.obras.push(o);
+        self.obras.fila.push(o);
         self.pendente = true;
     }
     /// Um alvo escrito antes e usado de novo espera as escritas.
@@ -528,12 +535,13 @@ impl<'b> Lista<'b> {
                 let mut info = [const { MaybeUninit::<vk::DescriptorBufferInfo>::uninit() }; 32];
                 let mut w = [const { MaybeUninit::<vk::WriteDescriptorSet>::uninit() }; 32];
                 let (mut n, mut faltam, fim) = (0, sujos, enviadas as usize);
+                let vez = crate::raiz::vez();
                 while faltam != 0 {
                     let k = faltam.trailing_zeros() as usize;
                     faltam &= faltam - 1;
                     let o = fim + 2 * k;
                     // Um endereço nulo ou de ninguém lê zero.
-                    let onde: *const _ = info[n].write(match crate::raiz::acha_buffer(u64::from(l.palavras[o]) | u64::from(l.palavras[o + 1]) << 32) {
+                    let onde: *const _ = info[n].write(match self.vistos[k & 7].acha(u64::from(l.palavras[o]) | u64::from(l.palavras[o + 1]) << 32, vez, crate::raiz::acha_buffer) {
                         Some((b, em, resta)) => vk::DescriptorBufferInfo { buffer: b, offset: em, range: resta.min(1 << 16) },
                         None => vk::DescriptorBufferInfo::default().range(vk::WHOLE_SIZE),
                     });

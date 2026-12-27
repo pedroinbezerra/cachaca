@@ -104,10 +104,10 @@ pub fn prepare(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
         let field_rva = tls
             .directory_rva
             .checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32);
-        for (entry, target) in dir64_relocations(&bytes, &info) {
-            if Some(target) == field_rva {
-                write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
-            }
+        // Only the field's entries are kept: an image has hundreds of
+        // thousands of others.
+        for (entry, _) in dir64_relocations(&bytes, &info, |target| Some(target) == field_rva) {
+            write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
         }
     }
 
@@ -123,7 +123,7 @@ const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
-fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
+fn dir64_relocations(bytes: &[u8], info: &ImageInfo, keep: impl Fn(u32) -> bool) -> Vec<(usize, u32)> {
     const DIR64: u16 = 10;
     let mut out = Vec::new();
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
@@ -155,6 +155,7 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
             // A sum past 4 GiB names nothing in an image.
             if e >> 12 == DIR64
                 && let Some(target) = page.checked_add(u32::from(e & 0xFFF))
+                && keep(target)
             {
                 out.push((entry, target));
             }
@@ -250,7 +251,7 @@ mod tests {
         let original = image(0x1000, 0xffff_fff0, &[0xa010, 0xa008]);
         let prepared = prepare(original.clone()).unwrap();
         assert_eq!(
-            dir64_relocations(&original, &prepared.info),
+            dir64_relocations(&original, &prepared.info, |_| true),
             [(DATA + 10, 0xffff_fff8)]
         );
         assert_eq!(u16_at(&prepared.bytes, DATA + 8), 0xa010);

@@ -496,6 +496,8 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    /// The window and rectangle of the last clip, and when.
+    static CLIPPED: std::sync::Mutex<Option<(usize, [i32; 4], std::time::Instant)>> = std::sync::Mutex::new(None);
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
         discard_raw();
@@ -518,8 +520,24 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
             return;
         }
         let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
-        ClipCursor(&clip);
+        let now = std::time::Instant::now();
+        let mut clipped = CLIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = (hwnd as usize, [clip.left, clip.top, clip.right, clip.bottom]);
+        if was && !clip_due(clipped.map(|(w, r, at)| ((w, r), now.duration_since(at))), next) {
+            return;
+        }
+        // A clip that fails is tried again at the next poll.
+        *clipped = (ClipCursor(&clip) != 0).then_some((next.0, next.1, now));
     }
+}
+
+/// Whether the cursor is clipped again: the window or rectangle changed, or
+/// the last clip is old (something else may have let the cursor go).
+/// `VODKA_AUD_11_2=0`: at every poll.
+fn clip_due(last: Option<((usize, [i32; 4]), std::time::Duration)>, next: (usize, [i32; 4])) -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*KEPT.get_or_init(|| std::env::var("VODKA_AUD_11_2").as_deref() != Ok("0"))
+        || last.is_none_or(|(clip, age)| clip != next || age >= std::time::Duration::from_millis(250))
 }
 
 fn raw_thread_enabled() -> bool {

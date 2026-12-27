@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use diagnostico::Relogio;
 
 use crate::object::This;
 
@@ -30,9 +30,6 @@ const LIVE: u8 = 2;
 /// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame
 /// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
-    if crate::alternar::sends_eagerly() {
-        return 256;
-    }
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
         std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
@@ -46,9 +43,6 @@ fn min_weight() -> u64 {
 }
 
 fn split_max_inflight() -> u64 {
-    if crate::alternar::sends_eagerly() {
-        return 4;
-    }
     static MAX: OnceLock<u64> = OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
@@ -108,9 +102,6 @@ fn name(m: u8) -> &'static str {
 /// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
 /// still overlapping GPU work) and 3 on >12T CPUs.
 fn parts() -> usize {
-    if crate::alternar::sends_eagerly() {
-        return 3;
-    }
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
         let default = if crate::host::effective_frame_threads() <= 12 {
@@ -159,7 +150,7 @@ static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
-    TOTAL[i].fetch_add(n, Relaxed);
+    diagnostico::soma(&TOTAL[i], n);
 }
 
 /// Says a must-be-zero event, the first few times.
@@ -394,23 +385,27 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     use super::Step;
     let mut total = 0u64;
     for &l in lists {
-        for host in crate::list::host_lists_of(l) {
+        let enough = crate::list::weigh_hosts(l, |host| {
             let d = host.deferred();
             total += 1 + d.copies.len() as u64;
             if total >= threshold {
-                return total;
+                return true;
             }
             for step in &d.copies {
                 match step {
                     &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
                         total += (len >> 16) as u64;
                         if total >= threshold {
-                            return total;
+                            return true;
                         }
                     }
                     _ => {}
                 }
             }
+            false
+        });
+        if enough {
+            break;
         }
     }
     total
@@ -569,10 +564,10 @@ struct Call {
     /// The last group sent, and the fence value behind it.
     last_sent: Option<(usize, u64)>,
     /// Live: when each group was sent.
-    sends: smallvec::SmallVec<[Instant; 3]>,
+    sends: smallvec::SmallVec<[Relogio; 3]>,
     /// The submission under way: its start, and each run's preparation's end.
-    begun: Option<Instant>,
-    prepared: smallvec::SmallVec<[Instant; 2]>,
+    begun: Option<Relogio>,
+    prepared: smallvec::SmallVec<[Relogio; 2]>,
 }
 
 thread_local! {
@@ -595,7 +590,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     if m == OFF {
         return false;
     }
-    line_due();
+    if diagnostico::ligado() {
+        line_due();
+    }
     add(CALLS, 1);
     if lists.len() < 2 {
         add(SMALL, 1);
@@ -614,7 +611,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
-    let planning = Instant::now();
+    let planning = Relogio::agora();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
@@ -695,7 +692,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SPLIT, 1);
         add(EARLY, (sends.len() - 1) as u64);
         let last = sends[sends.len() - 1];
-        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
+        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| (last - t).as_micros() as u64).sum();
         add(ADVANCE_US, advance);
     }
     true
@@ -708,7 +705,7 @@ pub(super) fn begin() {
     }
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
-            call.begun = Some(Instant::now());
+            call.begun = Some(Relogio::agora());
             call.prepared.clear();
         }
     });
@@ -723,7 +720,7 @@ pub(super) fn prepared() {
         if let Some(call) = c.borrow_mut().as_mut() {
             // Live reporting only consumes the first and last timestamps.
             // Report mode needs each run to reconstruct hypothetical cuts.
-            let now = Instant::now();
+            let now = Relogio::agora();
             if call.mode == LIVE && call.prepared.len() == 2 {
                 call.prepared[1] = now;
             } else {
@@ -760,11 +757,11 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     CALL.with(|c| {
         let mut c = c.borrow_mut();
         let Some(call) = c.as_mut() else { return };
-        let now = Instant::now();
+        let now = Relogio::agora();
         if let Some(begun) = call.begun.take() {
             let outside = match (call.prepared.first(), call.prepared.last()) {
-                (Some(&first), Some(&last)) => first.duration_since(begun) + now.duration_since(last),
-                _ => now.duration_since(begun),
+                (Some(&first), Some(&last)) => (first - begun) + (now - last),
+                _ => now - begun,
             };
             add(SUBMITS, 1);
             add(OUTSIDE_US, outside.as_micros() as u64);
@@ -783,7 +780,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             let advance: u64 = call.run_ends[..groups - 1]
                 .iter()
                 .filter(|&&end| end > 0)
-                .map(|&end| now.duration_since(call.prepared[end - 1]).as_micros() as u64)
+                .map(|&end| (now - call.prepared[end - 1]).as_micros() as u64)
                 .sum();
             add(ADVANCE_US, advance);
             return;
@@ -808,7 +805,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
 
 /// Check the cut against actual writes, including card copies added during preparation.
 #[cfg(feature = "diagnostics")]
-fn check_sent(call: &Call, sent: &super::Sent, now: Instant) {
+fn check_sent(call: &Call, sent: &super::Sent, now: Relogio) {
     let g = call.group;
     let end = call.bounds[g + 1];
     let rest = &call.summaries[end..];

@@ -75,7 +75,6 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
@@ -140,11 +139,18 @@ impl Ring {
         let cap = self.data.len();
         for (&l, &r) in left.iter().zip(right) {
             if self.len == cap {
-                self.start = (self.start + 1) % cap;
+                self.start += 1;
+                if self.start == cap {
+                    self.start = 0;
+                }
                 self.len -= 1;
                 self.dropped += 1;
             }
-            self.data[(self.start + self.len) % cap] = [l, r];
+            let mut at = self.start + self.len;
+            if at >= cap {
+                at -= cap;
+            }
+            self.data[at] = [l, r];
             self.len += 1;
             self.peak = self.peak.max(l.abs()).max(r.abs());
         }
@@ -155,9 +161,10 @@ impl Ring {
     fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
         let n = out.len().min(self.len);
         let cap = self.data.len();
-        for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = self.data[(self.start + i) % cap];
-        }
+        // Two straight copies, with no division per sample.
+        let first = n.min(cap - self.start);
+        out[..first].copy_from_slice(&self.data[self.start..self.start + first]);
+        out[first..n].copy_from_slice(&self.data[..n - first]);
         self.start = (self.start + n) % cap;
         self.len -= n;
         n
@@ -373,70 +380,10 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
 pub(super) fn on_playstation_connected() {
     if HOOKED.load(Ordering::Acquire)
         && !STOPPING.load(Ordering::Acquire)
-        && !LIVE_DISABLED.load(Ordering::Acquire)
     {
         start_player();
         wake_player();
     }
-}
-
-/// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn set_gain_db(db: f32) {
-    if let Some(linear) = linear_gain(db) {
-        GAIN.store(linear.to_bits(), Ordering::Relaxed);
-    }
-}
-
-/// Whether the PadHaptics mixer hook is installed (so live toggling is available).
-#[cfg(windows)]
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn is_hooked() -> bool {
-    HOOKED.load(Ordering::Acquire)
-}
-
-/// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
-/// menu. Returns `true` if applied immediately, or `false` if the mixer hook
-/// was disabled at startup (requires restart).
-#[cfg(windows)]
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn set_live_mode(mode: &str) -> bool {
-    if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
-        return false;
-    }
-    match parse_haptics_setting(Some(mode)) {
-        HapticsSetting::Off => {
-            LIVE_DISABLED.store(true, Ordering::Release);
-            ACTIVE.store(false, Ordering::Release);
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
-            }
-        }
-        HapticsSetting::ForceOn => {
-            LIVE_DISABLED.store(false, Ordering::Release);
-            if PLAYER_STARTED.load(Ordering::Acquire) {
-                ACTIVE.store(true, Ordering::Release);
-            } else {
-                start_player();
-            }
-        }
-        HapticsSetting::Auto => {
-            LIVE_DISABLED.store(false, Ordering::Release);
-            if super::playstation::present() {
-                if PLAYER_STARTED.load(Ordering::Acquire) {
-                    ACTIVE.store(true, Ordering::Release);
-                } else {
-                    start_player();
-                }
-            } else {
-                ACTIVE.store(false, Ordering::Release);
-                if let Some(ring) = lock().as_mut() {
-                    ring.clear();
-                }
-            }
-        }
-    }
-    true
 }
 
 /// Drop mixed audio without tearing down the controller or overriding the
@@ -466,7 +413,6 @@ pub(super) fn player_started_for_test() -> bool {
 pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
-    LIVE_DISABLED.store(false, Ordering::Release);
 }
 
 #[cfg(windows)]
@@ -951,7 +897,6 @@ mod tests {
         let mut ring = Ring::new(8);
         ring.push(&[1.0], &[1.0]);
         *lock() = Some(ring);
-        playstation::set_live_trigger_intensity("strong");
         playstation::set_levels(original, 1.0, 1.0);
         let active = playstation::triggers();
         assert_ne!(active, playstation::Triggers::default());
@@ -1108,23 +1053,6 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
-    }
-
-    #[test]
-    fn live_gain_updates_linear_scale_and_clamps() {
-        set_gain_db(0.0);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.0).abs() < 1e-5);
-        set_gain_db(6.0);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.995_262).abs() < 1e-4);
-        set_gain_db(100.0);
-        let max_scale = 10f32.powf(24.0 / 20.0);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
-        set_gain_db(-100.0);
-        let min_scale = 10f32.powf(-24.0 / 20.0);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
-        set_gain_db(f32::NAN);
-        set_gain_db(f32::INFINITY);
-        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
     }
 
     #[test]

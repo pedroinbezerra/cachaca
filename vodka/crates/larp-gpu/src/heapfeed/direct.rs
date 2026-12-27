@@ -233,8 +233,8 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        diagnostico::soma(&COUNTS[4], 1);
+        diagnostico::soma(&COUNTS[5], (to - from) as u64);
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
@@ -242,12 +242,12 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     match verdict {
         Verdict::InPlace => {}
         Verdict::CopyPending => {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(bytes, Relaxed);
+            diagnostico::soma(&COUNTS[2], 1);
+            diagnostico::soma(&COUNTS[3], bytes);
         }
         Verdict::InFlight => {
-            COUNTS[4].fetch_add(1, Relaxed);
-            COUNTS[5].fetch_add(bytes, Relaxed);
+            diagnostico::soma(&COUNTS[4], 1);
+            diagnostico::soma(&COUNTS[5], bytes);
         }
     }
     verdict == Verdict::InPlace
@@ -256,8 +256,8 @@ pub(super) fn may(from: usize, to: usize) -> bool {
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
 /// feed's lock.
 pub(super) fn wrote(from: usize, to: usize) {
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add((to - from) as u64, Relaxed);
+    diagnostico::soma(&COUNTS[0], 1);
+    diagnostico::soma(&COUNTS[1], (to - from) as u64);
     if let Some(m) = MARKS.get() {
         m.wrote(from, to, CUT.load(Relaxed));
     }

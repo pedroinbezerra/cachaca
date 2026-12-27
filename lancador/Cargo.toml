@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 description = "Launcher mínimo para jogos de Xbox no Linux (runtime vodka)"
 
 [dependencies]
+diagnostico = { path = "../diagnostico" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 rfd = "0.18"
 

@@ -66,13 +66,18 @@ impl Mark {
 }
 
 static SPILLS: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Whether [`SPILLS`] holds any, stored under its lock: most frames it holds
+/// none and [`mover`] goes by without the lock.
+static SPILLS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Called after a shadow is stored, with neither shadow table locked.
 pub(crate) fn note(copy: &Arc<Shadow>) {
     // A recording thread may already have bound the copy after the table
     // was unlocked. Its frame stamp still identifies an eligible spill.
     if copy.place.eligible() {
-        SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
+        let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
+        spills.push(Arc::downgrade(copy));
+        SPILLS_ANY.store(true, Relaxed);
     }
 }
 
@@ -118,6 +123,10 @@ pub(crate) fn mover() {
     let available = if frame < until { 0 } else { super::placement_room() };
     let headroom = CALM.lock().unwrap_or_else(|e| e.into_inner())
         .room(frame, until, super::pressure_level(), available);
+    // (One pushed just now is seen next frame, as one pushed after the lock.)
+    if !SPILLS_ANY.load(Relaxed) {
+        return;
+    }
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();
@@ -130,6 +139,7 @@ pub(crate) fn mover() {
                 copy.place.eligible()
             }
         });
+        SPILLS_ANY.store(!spills.is_empty(), Relaxed);
         candidates
     };
     #[cfg(feature = "diagnostics")]

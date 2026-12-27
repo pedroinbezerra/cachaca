@@ -4,6 +4,7 @@
 pub const DICIONARIO: [u8; 4] = [0x37, 0xa4, 0x30, 0xec];
 const QUADRO: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const BLOCO: usize = 128 << 10;
+use std::{borrow::Cow, sync::{Arc, LazyLock}};
 
 /// Um quadro válido com os bytes como estão.
 pub fn embala(b: &[u8]) -> Vec<u8> {
@@ -33,6 +34,18 @@ impl<'a> Frente<'a> {
     }
 }
 
+/// Os 8 bytes a partir de `byte`; fora de `b`, zeros.
+fn pontas(b: &[u8], byte: isize) -> u64 {
+    let mut v = 0u64;
+    for i in 0..8 {
+        let k = byte + i;
+        if k >= 0 && (k as usize) < b.len() {
+            v |= u64::from(b[k as usize]) << (8 * i);
+        }
+    }
+    v
+}
+
 /// Lê bits do fim para o começo; passar do começo dá zeros e `resta` negativo.
 struct Tras<'a> {
     b: &'a [u8],
@@ -47,13 +60,11 @@ impl<'a> Tras<'a> {
         // Os `n` bits que terminam em `resta`.
         let de = self.resta - n as isize;
         let byte = de.div_euclid(8);
-        let mut v = 0u64;
-        for i in 0..8 {
-            let k = byte + i;
-            if k >= 0 && (k as usize) < self.b.len() {
-                v |= u64::from(self.b[k as usize]) << (8 * i);
-            }
-        }
+        // Longe das pontas, os 8 bytes de uma vez.
+        let v = match usize::try_from(byte).ok().and_then(|k| self.b.get(k..)?.first_chunk::<8>()) {
+            Some(q) => u64::from_le_bytes(*q),
+            None => pontas(self.b, byte),
+        };
         (v >> de.rem_euclid(8)) as usize & ((1usize << n) - 1)
     }
     fn le(&mut self, n: u32) -> usize {
@@ -226,9 +237,9 @@ impl Huffman {
 /// O que um bloco herda do anterior ou do dicionário.
 #[derive(Clone)]
 struct Estado {
-    huffman: Option<Huffman>,
-    /// Literais, distâncias e cópias.
-    fse: [Option<Fse>; 3],
+    huffman: Option<Arc<Huffman>>,
+    /// Literais, distâncias e cópias. Um bloco troca a tabela, nunca a altera.
+    fse: [Option<Arc<Fse>>; 3],
     volta: [usize; 3],
 }
 
@@ -239,10 +250,12 @@ const PADRAO: [(&[i16], u32); 3] = [
     (&[1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1], 5),
     (&[1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1], 6),
 ];
+/// As de `PADRAO` já montadas.
+static PADROES: LazyLock<[Option<Arc<Fse>>; 3]> = LazyLock::new(|| PADRAO.map(|(p, log)| Fse::monta(p, log).map(Arc::new)));
 /// Maior log e maior símbolo de cada tabela.
 const LIMITE: [(u32, usize); 3] = [(9, 35), (8, 31), (9, 52)];
 
-fn literais(f: &mut Frente, e: &mut Estado) -> Option<Vec<u8>> {
+fn literais<'a>(f: &mut Frente<'a>, e: &mut Estado) -> Option<Cow<'a, [u8]>> {
     let h = usize::from(*f.0.first()?);
     let (tipo, forma) = (h & 3, h >> 2 & 3);
     if tipo < 2 {
@@ -251,14 +264,14 @@ fn literais(f: &mut Frente, e: &mut Estado) -> Option<Vec<u8>> {
             1 => f.num(2)? >> 4,
             _ => f.num(3)? >> 4,
         };
-        return Some(if tipo == 0 { f.bytes(n)?.to_vec() } else { vec![f.num(1)? as u8; n] });
+        return Some(if tipo == 0 { Cow::Borrowed(f.bytes(n)?) } else { Cow::Owned(vec![f.num(1)? as u8; n]) });
     }
     let (bytes, bits) = [(3, 10), (3, 10), (4, 14), (5, 18)][forma];
     let h = f.num(bytes)? >> 4;
     let (n, c) = (h & ((1 << bits) - 1), h >> bits);
     let mut c = Frente(f.bytes(c)?);
     if tipo == 2 {
-        e.huffman = Some(Huffman::le(&mut c)?);
+        e.huffman = Some(Arc::new(Huffman::le(&mut c)?));
     }
     let t = e.huffman.as_ref()?;
     let mut v = Vec::with_capacity(n);
@@ -272,7 +285,7 @@ fn literais(f: &mut Frente, e: &mut Estado) -> Option<Vec<u8>> {
         }
         t.abre(c.0, n.checked_sub(cada * 3)?, &mut v)?;
     }
-    Some(v)
+    Some(Cow::Owned(v))
 }
 
 fn bloco(b: &[u8], e: &mut Estado, dic: &[u8], v: &mut Vec<u8>) -> Option<()> {
@@ -288,13 +301,13 @@ fn bloco(b: &[u8], e: &mut Estado, dic: &[u8], v: &mut Vec<u8>) -> Option<()> {
         let modos = f.num(1)?;
         for (i, t) in e.fse.iter_mut().enumerate() {
             match modos >> (6 - 2 * i) & 3 {
-                0 => *t = Some(Fse::monta(PADRAO[i].0, PADRAO[i].1)?),
+                0 => *t = Some(PADROES[i].clone()?),
                 1 => {
                     let s = f.num(1)?;
                     if s > LIMITE[i].1 { return None; }
-                    *t = Some(Fse::um(s as u8));
+                    *t = Some(Arc::new(Fse::um(s as u8)));
                 }
-                2 => *t = Some(Fse::le(&mut f, LIMITE[i].0, LIMITE[i].1)?),
+                2 => *t = Some(Arc::new(Fse::le(&mut f, LIMITE[i].0, LIMITE[i].1)?)),
                 _ => {}
             }
         }
@@ -364,9 +377,9 @@ pub fn dicionario(dic: &[u8]) -> Option<Dicionario<'_>> {
             return None;
         }
         id = d.num(4)?;
-        e.huffman = Some(Huffman::le(&mut d)?);
+        e.huffman = Some(Arc::new(Huffman::le(&mut d)?));
         for i in [1, 2, 0] {
-            e.fse[i] = Some(Fse::le(&mut d, LIMITE[i].0, LIMITE[i].1)?);
+            e.fse[i] = Some(Arc::new(Fse::le(&mut d, LIMITE[i].0, LIMITE[i].1)?));
         }
         e.volta = [d.num(4)?, d.num(4)?, d.num(4)?];
     }
@@ -421,6 +434,14 @@ pub fn abre(b: &[u8], dic: &Dicionario) -> Option<Vec<u8>> {
 mod testes {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn os_oito_bytes_de_uma_vez_sao_os_das_pontas() {
+        let b: Vec<u8> = (1..40).collect();
+        for k in 0..=b.len() - 8 {
+            assert_eq!(u64::from_le_bytes(*b[k..].first_chunk::<8>().unwrap()), pontas(&b, k as isize));
+        }
+    }
 
     /// Contra a ferramenta oficial, se houver.
     #[test]

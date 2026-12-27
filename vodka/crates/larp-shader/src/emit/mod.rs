@@ -1201,6 +1201,7 @@ struct Form {
     shader: HostShader,
     loop_barriers: bool,
     split_lds_atomics: bool,
+    meetings: usize,
 }
 
 impl Form {
@@ -1209,6 +1210,7 @@ impl Form {
             shader,
             loop_barriers: false,
             split_lds_atomics: false,
+            meetings: 0,
         }
     }
 }
@@ -1385,12 +1387,35 @@ fn choose_form(
                 return again.map(|(shader, _)| shader);
             }
         }
+        // The form without skips once more with those over regions that hold no meeting
+        // kept as branches ([`ir::without_meeting_skips`]): taken where the lowering takes it
+        // too (it refuses a meeting where not every lane runs) and it meets no more often.
+        let quiet = |deep: bool, full: (Form, Option<u32>)| {
+            if !key::audit(key::Audit::A14C2) {
+                return full;
+            }
+            let Some((kp, kst, kio, kres)) = form(ir::without_meeting_skips(p, deep)) else {
+                return full;
+            };
+            match emit_program(c, native, &kp, &kst, &kio, &kres) {
+                Ok(kept)
+                    if kept.1 != Some(64)
+                        && kept.0.meetings <= full.0.meetings
+                        && (full.0.loop_barriers || !kept.0.loop_barriers)
+                        && (full.0.split_lds_atomics || !kept.0.split_lds_atomics) =>
+                {
+                    kept
+                }
+                _ => full,
+            }
+        };
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
+        for (k, f) in forms.iter().enumerate() {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    // (the first form leaves only early-outs out)
+                    return again.map(|full| if k == 1 { quiet(false, full).0 } else { full.0 });
                 }
             }
         }
@@ -1406,7 +1431,7 @@ fn choose_form(
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again.map(|full| quiet(true, full).0);
                     }
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
@@ -1982,6 +2007,7 @@ fn emit_program(
             shader,
             loop_barriers: l.loop_barriers,
             split_lds_atomics: l.split_lds_atomics,
+            meetings: l.meetings,
         },
         wave_size,
     ))

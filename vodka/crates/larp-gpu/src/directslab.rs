@@ -245,6 +245,8 @@ pub(crate) struct DirectAlloc {
     pub(crate) base_offset: u64,
     pub(crate) alloc_len: u64,
     pub(crate) lease: Arc<DirectLease>,
+    /// Where the CPU maps the slice (write-combined card memory: written only).
+    pub(crate) map: usize,
 }
 
 // A staged descriptor can outlive its Shadow. Capture the exact lease used
@@ -263,7 +265,7 @@ impl Drop for ViewLeaseScope {
 
 pub(crate) fn capture_view_lease<R>(make: impl FnOnce() -> R) -> (R, Option<Arc<DirectLease>>) {
     // The first view can itself allocate the first slice.
-    if ENABLED.get() == Some(&false) {
+    if ENABLED.get() == Some(&false) && !small_objects() {
         return (make(), None);
     }
     let _scope = ViewLeaseScope(VIEW_LEASE.replace(Some(None)));
@@ -285,6 +287,14 @@ pub(crate) fn note_view_lease(lease: &Arc<DirectLease>) {
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
+/// `VODKA_AUD_OBJ_PEQUENO=1` (off by default): a small buffer object written
+/// in place (`LARP_OBJECT_DIRECT`) takes a slice of a mapped slab instead of
+/// a buffer of its own, 64 KiB of the card's memory at least. On any card.
+pub(crate) fn small_objects() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_AUD_OBJ_PEQUENO").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn enabled(host: &crate::host::Host) -> bool {
     *ENABLED.get_or_init(|| {
         let asked = match std::env::var("LARP_FED_DIRECT").as_deref() {
@@ -297,8 +307,7 @@ fn enabled(host: &crate::host::Host) -> bool {
 }
 
 fn enabled_for(asked: Option<bool>, dedicated: u64) -> bool {
-    // Match heaps::heap_size_for. A lower launch budget alone should
-    // not opt a card with 10 GiB or more into sub-allocation.
+    // Match heaps::heap_size_for.
     asked.unwrap_or(dedicated != 0 && dedicated < (10 << 30))
 }
 
@@ -322,6 +331,16 @@ pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAl
         return None;
     }
     alloc_slice(host, kind, alloc_len)
+}
+
+/// [`alloc`] for [`small_objects`]: not asking the card's size.
+pub(crate) fn alloc_small(len: u64, readback: bool) -> Option<DirectAlloc> {
+    let alloc_len = eligible_slice(len, readback)?;
+    let host = crate::host::host()?;
+    if !host.card_mapped_supported() {
+        return None;
+    }
+    alloc_slice(host, PoolKind::Uploaded, alloc_len)
 }
 
 fn eligible_slice(len: u64, readback: bool) -> Option<u64> {
@@ -393,6 +412,8 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     Some(DirectAlloc {
         buffer,
         gpu,
+        // SAFETY: inside the slab's mapping.
+        map: unsafe { slab_data.add(offset as usize) } as usize,
         base_offset: offset,
         alloc_len,
         lease: Arc::new(DirectLease {

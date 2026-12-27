@@ -230,16 +230,36 @@ impl WarmedPipelines {
         dxil: &[u8],
         validate: impl FnOnce() -> (PipelineCheck, Duration),
     ) -> PipelineCheck {
-        journal.validate(hash, stage, dxil, || Self::check(cache, stage, dxil, validate))
+        let key = cache.map(|cache| (cache, Self::key(stage, dxil)));
+        journal.validate_unless(
+            hash,
+            stage,
+            dxil,
+            || key.is_some_and(|(cache, key)| cache.reused(key)),
+            || Self::check_keyed(key, validate),
+        )
     }
 
+    /// Whether `key` is already known good with the driver's cache warm.
+    fn reused(&self, key: [u8; 32]) -> bool {
+        let warm = self.prior.contains(&key) && matches!(*lock(&self.driver), DriverCache::Warm);
+        if warm {
+            lock(&self.observed).insert(key);
+        }
+        warm
+    }
+
+    #[cfg(test)]
     fn check(
         cache: Option<&Self>,
         stage: HwStage,
         dxil: &[u8],
         validate: impl FnOnce() -> (PipelineCheck, Duration),
     ) -> PipelineCheck {
-        let Some(cache) = cache else { return validate().0 };
+        Self::check_keyed(cache.map(|cache| (cache, Self::key(stage, dxil))), validate)
+    }
+
+    fn key(stage: HwStage, dxil: &[u8]) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         hash.update(match stage {
             HwStage::Ls => b"ls",
@@ -251,7 +271,14 @@ impl WarmedPipelines {
             HwStage::Ms => b"ms",
             HwStage::Cs => b"cs",
         });
-        let key = *hash.update(dxil).finalize().as_bytes();
+        *hash.update(dxil).finalize().as_bytes()
+    }
+
+    fn check_keyed(
+        cache: Option<(&Self, [u8; 32])>,
+        validate: impl FnOnce() -> (PipelineCheck, Duration),
+    ) -> PipelineCheck {
+        let Some((cache, key)) = cache else { return validate().0 };
         // Reserve the first distinct hits before entering the driver. Other
         // workers keep checking until ALL probes finish, without holding a
         // lock across driver calls or biasing the sample toward fast returns.
@@ -644,7 +671,10 @@ fn scan_with_interval(
     let mut hashing = Duration::ZERO;
     let mut seen = HashSet::new();
     let mut last = Instant::now();
-    for (i, entry) in super::input_files(paths, cache).enumerate() {
+    let mut empty = cache.filter(|_| remember_empty_files()).map(EmptyFiles::open);
+    // Our own list of them is no file of the title's.
+    let inputs = super::input_files(paths, cache).filter(|entry| entry.file_name() != EMPTY_FILES_NAME);
+    for (i, entry) in inputs.enumerate() {
         let files = i + 1;
         let mut tick = |unique| {
             if last.elapsed() >= report_interval {
@@ -652,10 +682,20 @@ fn scan_with_interval(
                 last = Instant::now();
             }
         };
+        let mark = empty.as_ref().and_then(|_| EmptyFiles::mark(&entry));
+        if let (Some(empty), Some(mark)) = (empty.as_mut(), &mark)
+            && empty.known.contains(mark)
+        {
+            empty.now.push(mark.clone());
+            tick(seen.len());
+            continue;
+        }
         // Keep skipping unreadable files. A stopped worker queue, however,
         // must interrupt this file and propagate its original error.
         let mut submitted = Ok(());
+        let mut found = false;
         let read = super::discovery::visit(entry.path(), |bytes| {
+            found = true;
             let before = Instant::now();
             let hash = blake3::hash(&bytes);
             let fresh = seen.insert(hash);
@@ -672,10 +712,76 @@ fn scan_with_interval(
             true
         });
         submitted?;
+        let whole = read.is_ok();
         check_read(entry.path(), read)?;
+        if whole
+            && !found
+            && let (Some(empty), Some(mark)) = (empty.as_mut(), mark)
+        {
+            empty.now.push(mark);
+        }
         tick(seen.len());
     }
+    if let Some(empty) = empty {
+        empty.save();
+    }
     Ok((seen.len(), hashing))
+}
+
+/// Bump when `discovery` finds containers it did not before: the files held
+/// to have none are then read again.
+const EMPTY_FILES_HEADER: &str = "vodka files with no shader container, scan 1";
+
+const EMPTY_FILES_NAME: &str = "prep-no-shader-files.txt";
+
+/// `VODKA_AUD_12_1` (on unless "0").
+fn remember_empty_files() -> bool {
+    std::env::var_os("VODKA_AUD_12_1").is_none_or(|v| v != "0")
+}
+
+/// The files a scan read whole and found no container in, by size, time of
+/// writing and path, kept beside the shader cache: a later preparation does
+/// not read them again (most of a game's folder, tens of gigabytes).
+struct EmptyFiles {
+    path: PathBuf,
+    known: HashSet<String>,
+    now: Vec<String>,
+}
+
+impl EmptyFiles {
+    fn open(cache: &std::path::Path) -> Self {
+        let path = cache.join(EMPTY_FILES_NAME);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut lines = text.lines();
+        let known = if lines.next() == Some(EMPTY_FILES_HEADER) {
+            lines.map(str::to_string).collect()
+        } else {
+            HashSet::new()
+        };
+        Self { path, known, now: Vec::new() }
+    }
+
+    /// The line of `entry`; `None` when it cannot be told apart from a
+    /// later file of its name.
+    fn mark(entry: &walkdir::DirEntry) -> Option<String> {
+        let metadata = entry.metadata().ok()?;
+        let written = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let path = entry.path().to_str().filter(|path| !path.contains('\n'))?;
+        Some(format!("{} {} {path}", metadata.len(), written.as_nanos()))
+    }
+
+    fn save(self) {
+        let mut text = String::from(EMPTY_FILES_HEADER);
+        for line in &self.now {
+            text.push('\n');
+            text.push_str(line);
+        }
+        let partial = self.path.with_extension("tmp");
+        let written = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &self.path));
+        if let Err(error) = written {
+            tracing::warn!(%error, "could not remember the files with no shader");
+        }
+    }
 }
 
 /// Resolve the same profile as run.rs without mounting the title, creating
@@ -1627,6 +1733,31 @@ mod tests {
             assert_eq!(ids, [1]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_file_with_no_shader_is_not_read_again_until_it_changes() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("prep-empty-{}-{nonce}", std::process::id()));
+        let (input, cache) = (root.join("input"), root.join("cache"));
+        std::fs::create_dir_all(&input)?;
+        std::fs::create_dir_all(&cache)?;
+        std::fs::write(input.join("data"), b"nothing here")?;
+        std::fs::write(input.join("shader"), dxbc_fixture(1))?;
+        let count = || {
+            let mut found = 0;
+            scan(std::slice::from_ref(&input), Some(&cache), |_, _, _| { found += 1; Ok(()) }, |_, _| {}).unwrap();
+            found
+        };
+        assert_eq!(count(), 1);
+        let list = std::fs::read_to_string(cache.join(EMPTY_FILES_NAME))?;
+        assert_eq!(list.lines().count(), 2);
+        assert!(list.ends_with("data"));
+        assert_eq!(count(), 1);
+        // Another size: read again.
+        std::fs::write(input.join("data"), dxbc_fixture(2))?;
+        assert_eq!(count(), 2);
+        std::fs::remove_dir_all(root)
     }
 
     #[test]

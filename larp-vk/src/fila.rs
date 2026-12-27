@@ -62,6 +62,9 @@ pub struct Fila {
     pub(crate) tranca: Arc<Mutex<()>>,
 }
 
+/// Os `vkQueueSubmit2` feitos até agora.
+pub static ENVIOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Fila {
     pub fn nova(b: &Base, qual: usize) -> Fila {
         static TRANCAS: Mutex<Vec<(vk::Queue, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
@@ -99,6 +102,7 @@ impl Fila {
             let c = junta(listas, &mut g.listas, &mut g.mais.2, |c| vk::CommandBufferSubmitInfo::default().command_buffer(c));
             vk::SubmitInfo2::default().wait_semaphore_infos(e).command_buffer_infos(c).signal_semaphore_infos(z)
         });
+        ENVIOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _t = self.tranca.lock().unwrap();
         // SAFETY: a de quem chama; a fila é de uma thread por vez.
         Ok(unsafe { b.dev.queue_submit2(self.fila, &i, vk::Fence::null()) }.inspect_err(|_| b.relata())?)

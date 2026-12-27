@@ -126,7 +126,7 @@ pub(crate) fn made(why: u8) {
 pub(crate) fn made_null(why: u8) {
     MADE.set(why);
     let path = usize::from(PATH.get()).min(PATHS - 1);
-    MADE_NULL[path][usize::from(why).min(REASONS - 1)].fetch_add(1, Relaxed);
+    diagnostico::soma(&MADE_NULL[path][usize::from(why).min(REASONS - 1)], 1);
 }
 
 /// The views this thread makes from here on are made by `path`.
@@ -266,7 +266,7 @@ static BINDS: AtomicU64 = AtomicU64::new(0);
 /// The stage bind's tables are made: its null entries are counted for
 /// `stage`'s program `hash`.
 pub(crate) fn end(stage: &str, hash: &str) {
-    BINDS.fetch_add(1, Relaxed);
+    diagnostico::soma(&BINDS, 1);
     let mismatched = MISMATCH_STAGE.replace(0);
     if mismatched > 0 {
         let mut t = MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner());

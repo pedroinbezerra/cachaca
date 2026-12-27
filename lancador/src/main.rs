@@ -16,17 +16,19 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Nome usado quando o pacote não traz MicrosoftGame.Config.
 const GAME_EXE: &str = "game_scarlett_master.exe";
 
 /// MangoHud só com o essencial: FPS (média e 1% low), tempo de quadro com gráfico,
-/// uso de CPU e GPU, VRAM e RAM. Amostragem a cada 500 ms para custar o mínimo.
+/// uso e temperatura de CPU e GPU, VRAM e RAM. Amostragem a cada 500 ms para custar o mínimo.
 /// Atalho nativo do MangoHud: Shift direito + F12 mostra ou esconde.
 const MEDIDOR: &str = "legacy_layout=0,fps,fps_metrics=avg+0.01,frame_timing,frametime,\
-cpu_stats,gpu_stats,vram,ram,fps_sampling_period=500,position=top-left,\
+cpu_stats,cpu_temp,gpu_stats,gpu_temp,vram,ram,fps_sampling_period=500,position=top-left,\
 background_alpha=0.5,font_size=18,round_corners=6";
 
 const DEFAULT_CONFIG: &str = "\
@@ -47,6 +49,17 @@ medidor = false
 
 # Gerador de quadros: mostra um quadro feito pela placa entre dois do jogo.
 gerador = false
+
+# Simula uma placa menor: toda economia de memória ligada e o jogo limitado a esta VRAM, em GB (8 ou 6; 0 desliga).
+# Pode mostrar manchas pretas piscando.
+simula_vram = 0
+
+# Modo de desenvolvedor: medições, conferências e sondas, para investigar problemas.
+# Desligado, nada disso roda ao jogar, e as variáveis de diagnóstico em [env] são ignoradas.
+desenvolvedor = false
+
+# Mudanças que gastam mais RAM, VRAM, CPU ou GPU em troca de desempenho (false desliga todas).
+gasta_mais = true
 
 # O jogo passa na frente dos outros programas na CPU e a memória dele não vai para o swap.
 prioridade = true
@@ -69,6 +82,10 @@ struct Config {
     skip_intro: bool,
     medidor: bool,
     gerador: bool,
+    /// VRAM simulada, em MB.
+    simula_vram: Option<u64>,
+    desenvolvedor: bool,
+    gasta_mais: bool,
     prioridade: bool,
     data_dir: PathBuf,
     cache_dir: PathBuf,
@@ -135,16 +152,130 @@ fn run() -> Result<ExitCode, String> {
         return Err("faltam shaders por preparar; abra o lançador e clique em Jogar ou em Preparar shaders".into());
     }
 
-    let mut child = cmd.spawn().map_err(|e| format!("não consegui iniciar {:?}: {e}", cmd.get_program()))?;
-    let aberto = std::sync::Arc::new(());
-    if matches!(mode, Mode::Play) {
-        cuida_da_fila(&path, &aberto);
-    }
-    let status = child.wait().map_err(|e| format!("erro ao acompanhar o jogo: {e}"))?;
+    let mut reaberturas = 0;
+    let status = loop {
+        let mut child = cmd.spawn().map_err(|e| format!("não consegui iniciar {:?}: {e}", cmd.get_program()))?;
+        let aberto = std::sync::Arc::new(());
+        if matches!(mode, Mode::Play) {
+            cuida_da_fila(&path, &aberto);
+        }
+        let mut vigia = Vigia::nova(&path, &cmd);
+        let mut travou = false;
+        while let Some(v) = &mut vigia {
+            if child.try_wait().map_err(|e| format!("erro ao acompanhar o jogo: {e}"))?.is_some() {
+                break;
+            }
+            match v.olha() {
+                Abertura::Esperar => std::thread::sleep(Duration::from_millis(500)),
+                Abertura::Pronto => vigia = None,
+                Abertura::Travou => {
+                    v.encerra(&mut child)?;
+                    travou = true;
+                    break;
+                }
+            }
+        }
+        if !travou {
+            break child.wait().map_err(|e| format!("erro ao acompanhar o jogo: {e}"))?;
+        }
+        if reaberturas == REABERTURAS {
+            return Err(format!("o jogo travou na abertura {} vezes seguidas; desisti", REABERTURAS + 1));
+        }
+        reaberturas += 1;
+        eprintln!("lancador: o jogo travou na abertura; abrindo de novo ({reaberturas} de {REABERTURAS})");
+        cmd = prepared_command(&path, &mode)?;
+    };
     if status.success() && matches!(mode, Mode::Prepare(_)) {
         anota_preparado(&path);
     }
     Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::from(status.code().unwrap_or(1) as u8) })
+}
+
+// ---------- trava na abertura ----------
+
+// Às vezes o jogo trava no começo (trava cruzada no win32u do Proton). Só a
+// abertura é observada: com o dispositivo criado, nada mais roda.
+
+/// Tempo sem o log crescer que, antes do dispositivo, é tido como trava.
+const PARADO: Duration = Duration::from_secs(10);
+/// Depois disso, contado do começo do log, desiste de observar.
+const OBSERVA: Duration = Duration::from_secs(60);
+pub(crate) const REABERTURAS: u32 = 2;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Abertura {
+    Esperar,
+    Pronto,
+    Travou,
+}
+
+fn abertura(log: &str, parado: Duration) -> Abertura {
+    if log.contains("D3D12.X device made") {
+        Abertura::Pronto
+    } else if parado >= PARADO && ["title thread priority", "back-buffer block"].iter().any(|m| log.contains(m)) {
+        Abertura::Travou
+    } else {
+        Abertura::Esperar
+    }
+}
+
+pub(crate) struct Vigia {
+    /// O escopo do systemd desta abertura: tudo o que ela criou está nele.
+    escopo: String,
+    log: PathBuf,
+    /// O log de antes disto é da abertura anterior.
+    aberto_em: SystemTime,
+    comecou: Option<Instant>,
+    tamanho: u64,
+    cresceu: Instant,
+}
+
+impl Vigia {
+    /// `None` se o comando não é o jogo num escopo próprio.
+    pub(crate) fn nova(config: &Path, cmd: &Command) -> Option<Vigia> {
+        let escopo = cmd.get_args().find_map(|a| a.to_str()?.strip_prefix("--unit="))?.to_string();
+        let log = load_config(config).ok()?.cache_dir.join("last-run.log");
+        Some(Vigia { escopo, log, aberto_em: SystemTime::now(), comecou: None, tamanho: 0, cresceu: Instant::now() })
+    }
+
+    /// `Pronto` também quando já não há o que observar.
+    pub(crate) fn olha(&mut self) -> Abertura {
+        let Ok(m) = fs::metadata(&self.log) else { return Abertura::Esperar };
+        if m.modified().map_or(true, |t| t < self.aberto_em) {
+            return Abertura::Esperar;
+        }
+        if self.comecou.get_or_insert_with(Instant::now).elapsed() > OBSERVA {
+            return Abertura::Pronto;
+        }
+        if m.len() != self.tamanho {
+            (self.tamanho, self.cresceu) = (m.len(), Instant::now());
+        }
+        let Ok(texto) = fs::read(&self.log) else { return Abertura::Esperar };
+        abertura(&String::from_utf8_lossy(&texto), self.cresceu.elapsed())
+    }
+
+    /// Mata o escopo desta abertura e espera todos os processos dele saírem.
+    /// Guarda o log dela em `travada.log`.
+    pub(crate) fn encerra(&self, child: &mut Child) -> Result<(), String> {
+        let _ = fs::copy(&self.log, self.log.with_file_name("travada.log"));
+        encerra_escopo(&self.escopo, child)
+    }
+}
+
+fn encerra_escopo(escopo: &str, child: &mut Child) -> Result<(), String> {
+    let systemctl = |args: &[&str]| Command::new("systemctl").arg("--user").args(args).arg(escopo).stderr(Stdio::null()).output();
+    let _ = systemctl(&["kill", "--signal=SIGKILL"]);
+    let limite = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < limite {
+        let saiu = matches!(child.try_wait(), Ok(Some(_)));
+        let vazio = systemctl(&["show", "--property=ActiveState", "--value"])
+            .is_ok_and(|o| o.status.success() && matches!(o.stdout.trim_ascii(), b"inactive" | b"failed"));
+        if saiu && vazio {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("o jogo travou na abertura e não consegui encerrá-lo".into())
 }
 
 /// Dá prioridade às threads que seguram o quadro enquanto `aberto` existir.
@@ -396,6 +527,9 @@ fn load_config(path: &Path) -> Result<Config, String> {
         skip_intro: get("skip_intro").map_or(true, yes),
         medidor: get("medidor").is_some_and(yes),
         gerador: get("gerador").is_some_and(yes),
+        simula_vram: get("simula_vram").and_then(|v| vram_simulada(&v)),
+        desenvolvedor: get("desenvolvedor").is_some_and(yes),
+        gasta_mais: get("gasta_mais").is_none_or(yes),
         prioridade: get("prioridade").map_or(true, yes),
         data_dir: path_of("data_dir").unwrap_or_else(|| data.join("data")),
         cache_dir: path_of("cache_dir").map_or_else(|| xdg("XDG_CACHE_HOME", ".cache").map(|c| c.join("vodka")), Ok)?,
@@ -513,20 +647,28 @@ fn win(p: &Path) -> String {
     format!("Z:{}", p.display().to_string().replace('/', "\\"))
 }
 
-/// Como no console, o jogo tem preferência sobre o resto: dez vezes o peso de
-/// cada outro aplicativo na CPU quando ela está disputada, e nada dele no swap.
 /// Um escopo do systemd do próprio usuário, sem senha; some quando o jogo fecha.
-/// `None` se este sistema não oferece isso: o jogo abre do jeito comum.
-pub(crate) fn com_prioridade() -> Option<Command> {
+/// Com `prioridade`, como no console, o jogo tem preferência sobre o resto: dez
+/// vezes o peso de cada outro aplicativo na CPU quando ela está disputada, e nada
+/// dele no swap.
+fn escopo(run: &Path, prioridade: bool) -> Command {
+    let mut cmd = Command::new(run);
+    cmd.args(["--user", "--scope", "--quiet", "--collect"]);
+    if prioridade {
+        cmd.args(["-p", "CPUWeight=1000", "-p", "MemorySwapMax=0"]);
+    }
+    cmd
+}
+
+/// O `systemd-run`, se este sistema aceita o escopo com prioridade.
+/// `None` se não oferece isso: o jogo abre do jeito comum.
+pub(crate) fn com_prioridade() -> Option<PathBuf> {
     let run = find_in_path("systemd-run")?;
-    let escopo = || {
-        let mut cmd = Command::new(&run);
-        cmd.args(["--user", "--scope", "--quiet", "--collect", "-p", "CPUWeight=1000", "-p", "MemorySwapMax=0", "--"]);
-        cmd
-    };
     // Uma vez só: a janela já pergunta ao abrir, e Jogar não espera.
     static ACEITA: OnceLock<bool> = OnceLock::new();
-    ACEITA.get_or_init(|| escopo().arg("true").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())).then(escopo)
+    ACEITA
+        .get_or_init(|| escopo(&run, true).args(["--", "true"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
+        .then_some(run)
 }
 
 /// O ambiente do umu (steamrt*) já foi baixado por inteiro.
@@ -548,9 +690,13 @@ fn build_command(c: &Config, game: &Path, runtime_exe: &Path, mode: &Mode) -> Re
         return Err(format!("Proton não encontrado em {}", proton.display()));
     }
 
-    let mut cmd = match matches!(mode, Mode::Play).then(|| c.prioridade.then(com_prioridade).flatten()).flatten() {
-        Some(mut cmd) => {
-            cmd.arg(umu);
+    // O jogo abre num escopo com nome: é por ele que uma abertura travada é encerrada.
+    let mut cmd = match matches!(mode, Mode::Play).then(com_prioridade).flatten() {
+        Some(run) => {
+            static ABERTURAS: AtomicU32 = AtomicU32::new(0);
+            let n = ABERTURAS.fetch_add(1, Ordering::Relaxed);
+            let mut cmd = escopo(&run, c.prioridade);
+            cmd.arg(format!("--unit=lancador-jogo-{}-{n}.scope", std::process::id())).arg("--").arg(umu);
             cmd
         }
         None => Command::new(umu),
@@ -560,6 +706,9 @@ fn build_command(c: &Config, game: &Path, runtime_exe: &Path, mode: &Mode) -> Re
     match mode {
         Mode::Play => {
             cmd.args(["run", &win(game), "--execute", "--console", &c.console]);
+            if let Some(mb) = c.simula_vram {
+                cmd.args(["--card-budget", &mb.to_string()]);
+            }
             if c.skip_intro {
                 cmd.args(["--", "-skipToIIS"]);
             }
@@ -613,6 +762,9 @@ fn build_command(c: &Config, game: &Path, runtime_exe: &Path, mode: &Mode) -> Re
         ("MESA_SHADER_CACHE_DIR", driver_cache.display().to_string()),
     ];
     env.extend(AJUSTES.iter().map(|(k, v)| (*k, v.to_string())));
+    if c.gasta_mais {
+        env.extend(GASTA_MAIS.iter().map(|(k, v)| (*k, v.to_string())));
+    }
     env.extend(divisao_de_imagens(vram_mb(), Path::new("/proc/driver/nvidia").exists()));
     // O umu consulta o servidor da Steam a cada abertura e, se ele não responde,
     // segura o jogo por meio minuto. Com o ambiente já instalado, uma tentativa
@@ -652,11 +804,41 @@ fn build_command(c: &Config, game: &Path, runtime_exe: &Path, mode: &Mode) -> Re
     for (k, v) in env {
         cmd.env(k, v);
     }
+    // O que o terminal ou a sessão tiver de diagnóstico também não passa: só a opção liga.
+    for k in diagnostico::VARIAVEIS.iter().chain([&diagnostico::CHAVE]) {
+        if !c.desenvolvedor {
+            cmd.env_remove(k);
+        }
+    }
+    if c.desenvolvedor {
+        cmd.env(diagnostico::CHAVE, "1");
+    }
     for (k, v) in &c.extra_env {
-        cmd.env(k, v);
+        if passa(k, c.desenvolvedor) {
+            cmd.env(k, v);
+        } else {
+            eprintln!("lancador: {k} é de diagnóstico e só vale com desenvolvedor = true");
+        }
+    }
+    // Por último: a simulação vale mais que as linhas de `[env]`.
+    if matches!(mode, Mode::Play) && c.simula_vram.is_some() {
+        for (k, _) in GASTA_MAIS {
+            cmd.env(k, "0");
+        }
+        for (k, v) in PC_FRACO {
+            cmd.env(k, v);
+        }
+        for (k, v) in divisao_de_imagens(Some(0), Path::new("/proc/driver/nvidia").exists()) {
+            cmd.env(k, v);
+        }
     }
     cmd.current_dir(&c.data_dir);
     Ok(cmd)
+}
+
+/// Se uma variável de `[env]` vai para o runtime: as de diagnóstico, só no modo de desenvolvedor.
+fn passa(nome: &str, desenvolvedor: bool) -> bool {
+    desenvolvedor || nome != diagnostico::CHAVE && !diagnostico::VARIAVEIS.contains(&nome)
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -697,27 +879,85 @@ const AJUSTES: &[(&str, &str)] = &[
     // Motor próprio, direto em Vulkan, e envio de dados sem fila de cópia
     ("VODKA_MOTOR", "vulkan"),
     ("LARP_HEAP_SCATTER", "1"),
-    ("VODKA_ENVIO_VRAM", "1"),
-    ("VODKA_SCOPED_BARRIERS", "1"),
     ("LARP_OBJECT_DIRECT", "1"),
     // Menos VRAM: ray tracing só com o que usa, texturas compactadas
     ("LARP_RT_POSITIONS_MB", "192"),
-    ("VODKA_RAIOS_SOB_DEMANDA", "1"),
     ("LARP_COMPACT_TEXTURES", "always"),
     ("LARP_TEX_BLOCK_MB", "64"),
     // No Proton o cache do driver não fica dentro do jogo: nada a procurar.
     ("LARP_DRIVER_CACHE_TRIM", "0"),
-    // Menos espera entre o processador e a placa: cópias que não se tocam sem espera no meio, leitura fora da
-    // tranca, preparo no mesmo envio das listas e a textura inteira num comando.
-    ("VODKA_COPIA_DISJUNTA", "1"),
-    ("VODKA_LE_FORA", "1"),
-    ("VODKA_PREPARO_JUNTO", "1"),
-    ("VODKA_TEXTURA_JUNTA", "1"),
+    // Dados descompactados na RAM, do segundo pedido em diante: carregando, 9 em cada 10 são pedidos uma vez só;
+    // jogando, 11% dos pedidos saem daqui com 128 MB (era até 512).
+    ("LARP_INFLATE_CACHE_MB", "128"),
+    // Blocos de memória devolvidos pelo jogo, guardados para o próximo pedido (era até 512 MB).
+    ("LARP_ARENA_KEEP", "128"),
+];
+
+/// O que gasta mais de um recurso em troca de desempenho ou de outro recurso. Fica à parte dos AJUSTES e sai inteiro
+/// com `gasta_mais = false` na configuração.
+const GASTA_MAIS: &[(&str, &str)] = &[
+    // Os dados do jogo em páginas de 2 MB: até 64 MB a mais de RAM, menos espera das threads do jogo pela memória.
+    ("VODKA_DADOS_GRANDES", "1"),
+    // As que o próprio jogo pede em páginas de 2 MB, já na criação.
+    ("VODKA_GRANDES_JA", "1"),
+];
+
+/// A VRAM, em MB, da placa simulada: 8 ou 6 GB.
+fn vram_simulada(gb: &str) -> Option<u64> {
+    match gb.trim() {
+        "8" => Some(8192),
+        "6" => Some(6144),
+        _ => None,
+    }
+}
+
+/// O que a simulação de placa menor liga além da divisão de imagens, sem o que gasta mais.
+const PC_FRACO: &[(&str, &str)] = &[
+    ("VODKA_AUD_OBJ_PEQUENO", "1"),
+    ("LARP_TEX_BLOCK_MB", "32"),
+    ("LARP_INFLATE_CACHE_MB", "64"),
+    ("LARP_ARENA_KEEP", "32"),
 ];
 
 #[cfg(test)]
 mod tests {
-    use super::{divisao_de_imagens, frame_rate, with_frame_rate};
+    use super::*;
+
+    #[test]
+    fn abertura_espera_fica_pronta_ou_trava() {
+        let (pouco, muito) = (Duration::from_secs(9), Duration::from_secs(10));
+        for marca in ["title thread priority capped", "hook: back-buffer block of"] {
+            assert_eq!(abertura(marca, pouco), Abertura::Esperar);
+            assert_eq!(abertura(marca, muito), Abertura::Travou);
+            assert_eq!(abertura(&format!("{marca}\ndevice: D3D12.X device made"), muito), Abertura::Pronto);
+        }
+        // Antes de o jogo começar, parado não é trava.
+        assert_eq!(abertura("", muito), Abertura::Esperar);
+        assert_eq!(abertura("vodka build version", muito), Abertura::Esperar);
+    }
+
+    #[test]
+    fn encerra_o_escopo_inteiro_e_so_ele() {
+        let Some(run) = com_prioridade() else { return };
+        let unidade = format!("lancador-teste-{}.scope", std::process::id());
+        let mut outro = Command::new("sleep").arg("30").spawn().unwrap();
+        // Um neto em outra sessão, como o wineserver.
+        let mut filho = escopo(&run, false)
+            .arg(format!("--unit={unidade}"))
+            .args(["--", "sh", "-c", "setsid sleep 30 & sleep 30"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(encerra_escopo(&unidade, &mut filho), Ok(()));
+        assert!(outro.try_wait().unwrap().is_none());
+        outro.kill().unwrap();
+        let _ = outro.wait();
+    }
+
+    #[test]
+    fn simula_so_8_ou_6_gb() {
+        assert_eq!(["8", " 6 ", "0", "", "16"].map(super::vram_simulada), [Some(8192), Some(6144), None, None, None]);
+    }
 
     #[test]
     fn imagens_so_dividem_memoria_abaixo_de_8_gb() {
@@ -727,6 +967,18 @@ mod tests {
         }
         assert_eq!(v(Some(6144), true), ["1", "1"]);
         assert_eq!(v(Some(6128), false), ["1", "0"]);
+    }
+
+    #[test]
+    fn diagnostico_so_passa_no_modo_de_desenvolvedor() {
+        for nome in [diagnostico::CHAVE, "VODKA_RELOGIO", "LARP_CARD_TIMES"] {
+            assert!(!passa(nome, false) && passa(nome, true), "{nome}");
+        }
+        assert!(passa("VODKA_VIGIA", false));
+        // O que o próprio Lançador passa não pode sumir com o modo desligado.
+        for (nome, _) in super::AJUSTES.iter().chain(super::GASTA_MAIS) {
+            assert!(passa(nome, false), "{nome}");
+        }
     }
 
     #[test]

@@ -387,24 +387,30 @@ impl LoadedImage {
         unsafe { write_slot(slot, rva, pointer) }
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
-    /// sections with different protections (delay-load tables in `.didat`).
+    /// Protects and restores each run of slots of one page at once: a page
+    /// has one protection, while import tables can sit in sections with
+    /// different ones (delay-load tables in `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
-        for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
+        for run in slots.chunk_by(|a, b| a.0 >> 12 == b.0 >> 12) {
+            let (low, high) = run.iter().fold((u32::MAX, 0), |(low, high), &(rva, _)| (low.min(rva), high.max(rva)));
+            let start = (self.base() + low as usize) as *const c_void;
+            let len = (high - low) as usize + 8;
             let mut old = 0;
             // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
+            if unsafe { VirtualProtect(start, len, PAGE_READWRITE, &mut old) } == 0 {
                 bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
+                    "VirtualProtect(IAT slot {low:#x}) failed: {}",
                     std::io::Error::last_os_error()
                 );
             }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
+            for &(rva, address) in run {
+                let slot = (self.base() + rva as usize) as *mut u64;
+                // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
+                unsafe { slot.write_volatile(address as u64) };
+            }
             let mut ignored = 0;
             // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+            unsafe { VirtualProtect(start, len, old, &mut ignored) };
         }
         Ok(())
     }

@@ -498,6 +498,8 @@ pub(crate) struct Lowered {
     /// can interleave in different orders across counters instead of preserving
     /// single-wave lane order.
     pub split_lds_atomics: bool,
+    /// The group meetings (barriers and the like) the module has, to compare forms.
+    pub meetings: usize,
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
@@ -1492,6 +1494,12 @@ struct Lower<'a> {
     pair: Option<V>,
     exchange_bank_stride: Option<u32>,
     exchange_bank_pairs: u8,
+    /// Without ping-pong, with a program that exchanges two dwords at once
+    /// ([`Lower::exchange_halves_2`]): 4 exchange dwords a console wave, so that both go
+    /// behind one pair of group barriers.
+    exchange_wide: bool,
+    /// The last [`Lower::active_f64_sum`]: its operands and block, then its two words.
+    f64_sum: Option<((Value, Value, Value, usize), V, V)>,
     exchange_bank_adds: HashSet<u32>,
     exchange_trailing_syncs: HashSet<u32>,
     exchange_sites: Vec<super::bitcode::ExchangeSite>,
@@ -3830,6 +3838,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_bank_stride: Option<u32> = None;
         let mut exchange_bank_pairs: u8 = 1;
+        let mut exchange_wide = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3990,6 +3999,16 @@ impl<'a> Lower<'a> {
                                         s.lds_dwords += 8 * n_waves;
                                         exchange_bank_stride = Some(4 * n_waves);
                                         exchange_bank_pairs = 2;
+                                    } else if super::key::audit(super::key::Audit::A14A3)
+                                        && group > 32
+                                        && !LOCAL_WAVES.get()
+                                        && s.lds_dwords + 4 * n_waves + extra <= 8000
+                                        && insts().any(|i| {
+                                            i.name() == "v_readfirstlane_b32" || i.name().starts_with("v_add_f64")
+                                        })
+                                    {
+                                        s.lds_dwords += 4 * n_waves;
+                                        exchange_wide = true;
                                     } else {
                                         s.lds_dwords += 2 * n_waves;
                                     }
@@ -4246,6 +4265,8 @@ impl<'a> Lower<'a> {
             pair: None,
             exchange_bank_stride,
             exchange_bank_pairs,
+            exchange_wide,
+            f64_sum: None,
             exchange_bank_adds: HashSet::new(),
             exchange_trailing_syncs: HashSet::new(),
             exchange_sites: Vec::new(),
@@ -4757,6 +4778,13 @@ impl<'a> Lower<'a> {
             return Err("a wave reduction in a mesh shader");
         }
         let c = self.cur;
+        // The other word of the same sum in the same block: the same lanes, the same value.
+        let key = (lo, hi, mask, c);
+        if let Some(&(k, r_lo, r_hi)) = self.f64_sum.as_ref()
+            && k == key
+        {
+            return Ok(if high { r_hi } else { r_lo });
+        }
         let &m = self
             .x
             .st
@@ -4808,6 +4836,8 @@ impl<'a> Lower<'a> {
             r_lo = self.s.m.extract(c, split, 0);
             r_hi = self.s.m.extract(c, split, 1);
         }
+        // (the words are of `self.cur` still: an exchange opens no block)
+        self.f64_sum = Some((key, r_lo, r_hi));
         Ok(if high { r_hi } else { r_lo })
     }
 
@@ -5233,6 +5263,7 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             loop_barriers,
             split_lds_atomics,
+            meetings: self.meets.len(),
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -5682,6 +5713,9 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        if self.user_zero_loading {
+            self.s.m.set_user_zero(index / 4, index % 4);
+        }
         // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
         let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
             row
@@ -7326,7 +7360,7 @@ impl<'a> Lower<'a> {
     /// console wave behind a single group barrier (cutting `v_readfirstlane_b32`
     /// and `active_f64_sum` from 4 barriers to 1 with ping-pong enabled).
     fn exchange_halves_2(&mut self, at: usize, mine0: V, mine1: V) -> ((V, V), (V, V)) {
-        if self.exchange_bank_stride.is_none() || self.local {
+        if self.exchange_bank_stride.is_none() && !self.exchange_wide || self.local {
             return (self.exchange_halves(at, mine0), self.exchange_halves(at, mine1));
         }
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
@@ -7365,7 +7399,9 @@ impl<'a> Lower<'a> {
         let lo1 = self.s.m.load(at, p2);
         let hi1 = self.s.m.load(at, p3);
         let trailing = self.group_sync(at);
-        if let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing) {
+        if self.exchange_bank_stride.is_some()
+            && let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing)
+        {
             self.exchange_trailing_syncs.insert(trail_id);
             self.exchange_sites.push(super::bitcode::ExchangeSite {
                 block: at,
@@ -7394,6 +7430,7 @@ impl<'a> Lower<'a> {
         let shift = self.s.m.i32(match self.exchange_bank_pairs {
             4 => 3,
             2 => 2,
+            _ if self.exchange_wide => 2,
             _ => 1,
         });
         let scaled = self.s.m.bin(e, Bin::Shl, wave, shift);
@@ -15894,6 +15931,9 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.src(inst, 0)?, self.src(inst, 1)?)
                 };
+                // The reflections' fill test (`by_hash::ReflectionFill`): `ir::build` gave it
+                // the ratio of the screen to the reflections.
+                let a = self.fill_threshold(inst, a);
                 let signed = ty == "i32" || ty == "i16";
                 let p = match op {
                     "eq" => pred::EQ,
@@ -15918,6 +15958,37 @@ impl<'a> Lower<'a> {
         };
         self.lane_bits_for(inst, r);
         Ok(())
+    }
+
+    /// The bound of the reflections' fill test where `inst` is it (`v_cmpx_le_u32 exec, 128,
+    /// i`, which alone reads s46, or s10 and s30, besides its operands): 64 where the screen
+    /// is twice the reflections (the ratio as an integer or a float), else `bound` itself.
+    fn fill_threshold(&mut self, inst: &Inst, bound: V) -> V {
+        let Fields::Valu(v) = &inst.fields else {
+            return bound;
+        };
+        if inst.name() != "v_cmpx_le_u32" || v.src.first() != Some(&Operand::Literal(128)) {
+            return bound;
+        }
+        // (a register without a host form leaves the bound as it is)
+        let ratio = match (inst.read(Reg::S(46)), inst.read(Reg::S(10)), inst.read(Reg::S(30))) {
+            (Some(r), _, _) => self.i32_of(r).ok(),
+            (None, Some(a), Some(b)) => match (self.i32_of(a), self.i32_of(b)) {
+                (Ok(a), Ok(b)) => Some(self.s.m.bin(self.cur, Bin::Mul, a, b)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(ratio) = ratio else {
+            return bound;
+        };
+        let c = self.cur;
+        let (two, float) = (self.s.m.i32(2), self.s.m.i32(0x4000_0000));
+        let int = self.s.m.cmp(c, pred::EQ, ratio, two);
+        let float = self.s.m.cmp(c, pred::EQ, ratio, float);
+        let half = self.s.m.bin(c, Bin::Or, int, float);
+        let k64 = self.s.m.i32(64);
+        self.s.m.select(c, half, k64, bound)
     }
 
     fn lane(&mut self, inst: &Inst, value: Option<bool>) {

@@ -175,7 +175,8 @@ impl Memory {
         // there: every access of a shader that walks a structure reads it
         // first, and the next node's address waits for the read. In the
         // PC's memory each was a trip over the bus.
-        let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
+        // (Zeroed below, whole: not by the creation too.)
+        let directory = match host.card_mapped_unzeroed(crate::hostmem::Pool::Bind, dwords * 4) {
             Some((buffer, data)) => {
                 crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
                 // SAFETY: a fresh mapping of that many bytes.
@@ -270,7 +271,7 @@ impl Memory {
             Some(&n) => n as usize,
             None => {
                 let Some(n) = self.number() else {
-                    NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    diagnostico::soma(&NO_NUMBER, 1);
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
                         tracing::warn!(
@@ -401,7 +402,7 @@ impl Memory {
         }
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
-        GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        diagnostico::soma(&GIVEN_BACK, 1);
     }
 
     /// The pages shaders found empty since the last frame: each gets its
@@ -663,12 +664,12 @@ pub(crate) fn ready(
         }
         let count = |w: usize, bytes: u64| {
             if cfg!(feature = "diagnostics") {
-                WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                diagnostico::soma(&WHOLE[w], 1);
+                diagnostico::soma(&WHOLE[w + 1], bytes);
             }
         };
         if cfg!(feature = "diagnostics") && each == 2 {
-            WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            diagnostico::soma(&WHOLE[W_LISTS], 1);
         }
         for c in m.copies.iter().flatten() {
             if !list.first_use(key(each, c.id)) {

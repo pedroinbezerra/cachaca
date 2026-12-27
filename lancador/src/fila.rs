@@ -98,13 +98,16 @@ pub(crate) fn vigia(prefixo: &Path, alternar: bool, registro: &Path, fim: impl F
     let mut alvos: Vec<(u32, u32)> = Vec::new();
     // Voltas desde a última varredura; 0 manda varrer de novo.
     let mut idade = 0;
+    // Todas já no nível certo na última conferência: a próxima é na varredura.
+    let mut certas = false;
     while !fim() {
         std::thread::sleep(PASSO);
         let Some(pid) = jogo else {
             (jogo, servidor) = processos(prefixo);
             continue;
         };
-        if idade == 0 {
+        let varre = idade == 0;
+        if varre {
             let raiz = PathBuf::from(format!("/proc/{pid}/task"));
             alvos = numeros(&raiz)
                 .into_iter()
@@ -125,18 +128,22 @@ pub(crate) fn vigia(prefixo: &Path, alternar: bool, registro: &Path, fim: impl F
             if !ligado {
                 volta(&alvos.iter().map(|a| a.1).collect::<Vec<_>>());
             }
+            certas = false;
             anota(if ligado { "ligado" } else { "desligado" });
         }
-        if !ligado {
+        if !ligado || (certas && !varre) {
             continue;
         }
+        certas = true;
         for &(dono, tid) in &alvos {
             let tarefa = PathBuf::from(format!("/proc/{dono}/task/{tid}"));
             let Some(atual) = nice(&tarefa) else {
                 idade = 0; // a thread sumiu
+                certas = false;
                 continue;
             };
             if atual > NIVEL && !recusadas.contains(&tid) {
+                certas = false; // conferir de novo na volta seguinte
                 if sobe(dono, tid) {
                     if !alternar {
                         anota(&format!("subiu {}", fs::read_to_string(tarefa.join("comm")).unwrap_or_default().trim()));

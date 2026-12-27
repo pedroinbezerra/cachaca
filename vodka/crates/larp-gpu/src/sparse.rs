@@ -251,16 +251,6 @@ fn tier(device: &ID3D12Device) -> i32 {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
-    // NVIDIA's driver can exhaust GPU address mappings under vkd3d
-    // (PR #204). Leave Radeon and native Windows on their existing path.
-    // What runs out are the structures' mappings, one a 64 KiB tile. Geometry
-    // maps 4 MiB at a time: it can stay reserved ([`on_demand`]).
-    let whole = crate::vendor::policy().whole_buffers && on_demand() == [false; 2];
-    if whole && tier >= D3D12_TILED_RESOURCES_TIER_1.0 {
-        tracing::info!(tier, "LARP_WINE_NO_SPARSE: using whole buffers");
-        TIER.store(0, Ordering::Relaxed);
-        return 0;
-    }
     // `LARP_RT_WHOLE`: the buffers are made whole whatever the device has, for a frame
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
@@ -292,25 +282,17 @@ fn tier(device: &ID3D12Device) -> i32 {
     tier
 }
 
-/// Where the policy asks for whole buffers, those of streamed geometry
-/// (`VODKA_GEOMETRIA_SOB_DEMANDA=1`) and of ray tracing
-/// (`VODKA_RAIOS_SOB_DEMANDA=1`) are reserved all the same.
-fn on_demand() -> [bool; 2] {
-    static ON: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        ["VODKA_GEOMETRIA_SOB_DEMANDA", "VODKA_RAIOS_SOB_DEMANDA"]
-            .map(|v| std::env::var(v).is_ok_and(|v| v.trim() == "1"))
-    })
-}
-
-/// Whether the policy leaves a buffer of `class` reserved.
-fn may_reserve(whole: bool, [geometry, rays]: [bool; 2], class: Class) -> bool {
-    !whole || if class == Class::Geometry { geometry } else { rays }
+/// Whether a buffer of `class` is reserved. The policy asks for whole buffers
+/// where NVIDIA's driver ran out of address mappings under vkd3d (PR #204):
+/// ray tracing's stay reserved all the same: they use a small part of what
+/// they ask for.
+fn may_reserve(whole: bool, class: Class) -> bool {
+    !whole || class != Class::Geometry
 }
 
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
 pub(crate) fn whole(class: Class) {
-    WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
+    diagnostico::soma(&WHOLE[class as usize], 1);
 }
 
 impl Sparse {
@@ -320,7 +302,7 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if !may_reserve(crate::vendor::policy().whole_buffers, on_demand(), class) {
+        if !may_reserve(crate::vendor::policy().whole_buffers, class) {
             return None;
         }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
@@ -361,8 +343,8 @@ impl Sparse {
             );
             id
         };
-        BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
-        RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
+        diagnostico::soma(&BUFFERS[class as usize], 1);
+        diagnostico::soma(&RESERVED[class as usize], width);
         Some(Arc::new(Sparse { id, resource, width, chunk, class }))
     }
 
@@ -401,7 +383,7 @@ impl Sparse {
                     if c > first {
                         release(&mut r, self.id, first, c - 1);
                     }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
+                    diagnostico::soma(&REFUSED[self.class as usize], 1);
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
                         tracing::warn!(
@@ -434,8 +416,8 @@ impl Drop for Sparse {
             let freed = before - entry.chunks.len() as u64;
             HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
             if entry.chunks.is_empty() {
-                RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
-                BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
+                diagnostico::tira(&RESERVED[self.class as usize], self.width);
+                diagnostico::tira(&BUFFERS[self.class as usize], 1);
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
@@ -470,7 +452,8 @@ impl Drop for Span {
 fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
-    let now = crate::host::now_us();
+    // Read only if a chunk goes idle: most releases leave users.
+    let mut now = None;
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -478,6 +461,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             continue;
         }
         if k.mapped {
+            let now = *now.get_or_insert_with(crate::host::now_us);
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if idle.len() == 1 {
@@ -541,8 +525,8 @@ pub(crate) fn send(host: &crate::host::Host) {
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
             });
-            MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
-            MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
+            diagnostico::soma(&MAPPED[e.class as usize], 1);
+            diagnostico::soma(&MAPS[e.class as usize], 1);
         }
         while let Some(&(at, id, c)) = idle.front() {
             if cutoff.is_none_or(|last| at > last) {
@@ -559,8 +543,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
             let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+            diagnostico::tira(&MAPPED[class], 1);
+            diagnostico::soma(&UNMAPS[class], 1);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
         for id in std::mem::take(dead) {
@@ -569,12 +553,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
-                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-                UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                diagnostico::tira(&MAPPED[class], 1);
+                diagnostico::soma(&UNMAPS[class], 1);
                 HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             }
-            RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
-            BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
+            diagnostico::tira(&RESERVED[class], e.width);
+            diagnostico::tira(&BUFFERS[class], 1);
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
@@ -829,9 +813,7 @@ mod tests {
 fn only_the_classes_asked_for_are_reserved_where_whole_buffers_are_asked() {
     for class in [Class::Positions, Class::Structures, Class::Geometry] {
         let geometry = class == Class::Geometry;
-        assert!(may_reserve(false, [false; 2], class) && may_reserve(true, [true; 2], class));
-        assert!(!may_reserve(true, [false; 2], class));
-        assert_eq!(may_reserve(true, [true, false], class), geometry);
-        assert_eq!(may_reserve(true, [false, true], class), !geometry);
+        assert!(may_reserve(false, class));
+        assert_eq!(may_reserve(true, class), !geometry);
     }
 }

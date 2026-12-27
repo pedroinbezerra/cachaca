@@ -352,8 +352,15 @@ fn buffer(mut desc: D3D12_RESOURCE_DESC, onde: Onde) -> Result<ID3D12Resource2> 
                     b.dev.bind_buffer_memory(x, p.memoria, p.inicio + em).map_err(erro_vk)?;
                     Ok((None, if p.dados == 0 { 0 } else { p.dados + *em as usize }))
                 }
-                Onde::Proprio(props, _) => {
-                    let p = m.pega_em(nec.memory_type_bits, lugar(props), Classe::Buffer, nec.size, nec.alignment.max(PEDACO), 0.5).map_err(sem_memoria)?;
+                Onde::Proprio(props, f) => {
+                    let onde = lugar(props);
+                    // Na placa, escrito pela CPU e com esta marca: a memória é só dele, para quem muda o mapeamento de lugar.
+                    let p = if onde == Lugar::SubidaPlaca && f.contains(D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS) {
+                        let tipo = m.tipo(nec.memory_type_bits, onde).ok_or(E_OUTOFMEMORY)?;
+                        m.pega_sozinho(tipo, Classe::Buffer, nec.size, 0.5)
+                    } else {
+                        m.pega_em(nec.memory_type_bits, onde, Classe::Buffer, nec.size, nec.alignment.max(PEDACO), 0.5)
+                    }.map_err(sem_memoria)?;
                     if let Err(e) = b.dev.bind_buffer_memory(x, p.memoria, p.inicio) {
                         m.solta(p);
                         return Err(erro_vk(e));
@@ -386,16 +393,15 @@ fn imagem(mut desc: D3D12_RESOURCE_DESC, onde: Onde, casts: &[DXGI_FORMAT]) -> R
     let p = pedido(&desc, casts)?;
     let esparsa = matches!(onde, Onde::Reservado { .. });
     // SAFETY: a memória é ligada abaixo, ou pelas trocas do jogo.
-    let i = unsafe { b.imagem_nua(p, if esparsa { ESPARSA } else { Default::default() }) }.map_err(erro_r)?;
+    let (i, nec) = unsafe { b.imagem_medida(p, if esparsa { ESPARSA } else { Default::default() }) }.map_err(erro_r)?;
     let resto = || {
         // SAFETY: `i` é nova; o pedaço cobre a imagem, e é de um tipo que serve.
         unsafe {
-            let nec = b.dev.get_image_memory_requirements(i.imagem);
-            desc.Alignment = if desc.Alignment == PEQUENO { PEQUENO } else { nec.alignment.max(PEDACO) };
+            desc.Alignment = if desc.Alignment == PEQUENO { PEQUENO } else { nec.alinha.max(PEDACO) };
             match &onde {
                 Onde::Heap(h, em) => {
                     let p = &super::heap(h).pedaco;
-                    if !(p.inicio + em).is_multiple_of(nec.alignment) || em + nec.size > p.tamanho || nec.memory_type_bits & 1 << p.tipo() == 0 {
+                    if !(p.inicio + em).is_multiple_of(nec.alinha) || em + nec.tamanho > p.tamanho || nec.tipos & 1 << p.tipo() == 0 {
                         return Err(E_INVALIDARG.into());
                     }
                     b.dev.bind_image_memory(i.imagem, p.memoria, p.inicio + em).map_err(erro_vk)?;
@@ -404,14 +410,14 @@ fn imagem(mut desc: D3D12_RESOURCE_DESC, onde: Onde, casts: &[DXGI_FORMAT]) -> R
                 Onde::Proprio(props, _) => {
                     // Alvos são os últimos que o sistema deve tirar da placa.
                     let prioridade = if p.alvo || p.profundidade || p.escrita { 1.0 } else { 0.5 };
-                    let p = m.pega_em(nec.memory_type_bits, lugar(props), Classe::Imagem, nec.size, nec.alignment, prioridade).map_err(sem_memoria)?;
+                    let p = m.pega_em(nec.tipos, lugar(props), Classe::Imagem, nec.tamanho, nec.alinha, prioridade).map_err(sem_memoria)?;
                     if let Err(e) = b.dev.bind_image_memory(i.imagem, p.memoria, p.inicio) {
                         m.solta(p);
                         return Err(erro_vk(e));
                     }
                     Ok((Some(p), None))
                 }
-                Onde::Reservado { .. } => Ok((None, Some(Box::new(Ladrilhos::da_imagem(&i, nec.alignment)?)))),
+                Onde::Reservado { .. } => Ok((None, Some(Box::new(Ladrilhos::da_imagem(&i, nec.alinha)?)))),
             }
         }
     };

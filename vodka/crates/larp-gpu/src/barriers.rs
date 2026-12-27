@@ -407,9 +407,8 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 
 /// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
 /// Keep the experiment outside the pipeline manifest's LARP_/VKD3D_ inputs.
-pub(crate) fn scoped_barriers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VODKA_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+pub(crate) const fn scoped_barriers() -> bool {
+    true
 }
 
 /// Append only the required layout transitions. In particular, layouts()
@@ -1964,6 +1963,9 @@ pub(crate) struct Batch {
     textures: Vec<Texture>,
     /// Number of textures queued before the single contiguous global group.
     prefix: usize,
+    /// [`ordering_boundary`] of what is queued, kept as it goes in so each
+    /// merge looks only at what arrives.
+    boundary: bool,
 }
 
 // SAFETY: texture pointers reference free-threaded D3D12 resources. The
@@ -2015,7 +2017,8 @@ fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
 
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
-        Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
+        let boundary = ordering_boundary(globals, textures);
+        Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0, boundary }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2026,6 +2029,7 @@ impl Batch {
         self.globals.clear();
         self.textures.clear();
         self.prefix = 0;
+        self.boundary = false;
         // Do not retain an exceptional run spanning many groups on
         // every pooled command list. Keep up to one full group per kind.
         if self.globals.capacity() > MOST_RECORDS as usize {
@@ -2046,11 +2050,12 @@ impl Batch {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
-        if !self.is_empty() {
+        let empty = self.is_empty();
+        if !empty {
             if self.full() && globals == [FULL] && textures.is_empty() {
                 return true;
             }
-            if ordering_boundary(&self.globals, &self.textures)
+            if self.boundary
                 || ordering_boundary(globals, textures)
                 || textures.iter().any(|b| {
                     self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
@@ -2074,7 +2079,12 @@ impl Batch {
             self.globals.extend_from_slice(globals);
             if had_globals {
                 dedup_globals(&mut self.globals);
+                // Only globals can have changed by merging with each other.
+                self.boundary = ordering_boundary(&self.globals, &[]);
             }
+        }
+        if empty {
+            self.boundary = ordering_boundary(globals, textures);
         }
         self.textures.extend_from_slice(textures);
         true

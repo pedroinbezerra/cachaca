@@ -161,6 +161,7 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    let fill = crate::emit::by_hash::reflection_fill(code);
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -232,6 +233,13 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             };
         }
         if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+            // The reflections' fill test also reads their ratio to the screen
+            // (`emit::by_hash::ReflectionFill`).
+            if let Some(f) = fill
+                && machine.offset == f.test
+            {
+                reads.extend(f.ratio.iter().map(|&r| Reg::S(r)));
+            }
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -256,7 +264,30 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     split_irreducible(&mut blocks)?;
 
-    Ok(rename(blocks, wave64, vgprs))
+    let mut program = rename(blocks, wave64, vgprs);
+    if let Some(f) = fill {
+        check_fill_ratio(&mut program, f);
+    }
+    Ok(program)
+}
+
+/// The ratio registers the fill test was given hold what the rule says only if each is as
+/// its own code made it: written by an instruction of that stretch (not an entry value, a
+/// join or a later write). Otherwise the test keeps its own operands.
+fn check_fill_ratio(p: &mut Program, f: &crate::emit::by_hash::ReflectionFill) {
+    let made: std::collections::HashSet<Value> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| (f.made.0..=f.made.1).contains(&i.machine.offset))
+        .flat_map(|i| i.writes.iter().map(|w| w.1))
+        .collect();
+    let ratio = |r: Reg| matches!(r, Reg::S(c) if f.ratio.contains(&c));
+    for inst in p.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if inst.machine.offset == f.test && !inst.reads.iter().filter(|r| ratio(r.0)).all(|r| made.contains(&r.1)) {
+            inst.reads.retain(|r| !ratio(r.0));
+        }
+    }
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -1409,6 +1440,38 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    skips_left_out(p, deep, false)
+}
+
+/// [`without_skips`], keeping the skips whose region has nothing the two host waves of a
+/// console wave would have to meet at ([`may_meet`]): those stay branches and the region is
+/// not walked. `None` if no skip is kept by that, or none is left out. A guess from the
+/// instructions alone: the lowering refuses a meeting where not every lane runs, as for any
+/// form, and the caller then takes [`without_skips`].
+pub(crate) fn without_meeting_skips(p: &Program, deep: bool) -> Option<Program> {
+    skips_left_out(p, deep, true)
+}
+
+/// Whether `inst` may make the lowering meet the group or exchange between host waves: LDS,
+/// barriers, lane reads and writes, lane numbers, lane swizzles, lane masks counted or
+/// searched as numbers.
+fn may_meet(inst: &Inst) -> bool {
+    let name = inst.name();
+    name.starts_with("ds_")
+        || name.starts_with("s_barrier")
+        || name.starts_with("s_sendmsg")
+        || name.contains("readlane")
+        || name.contains("readfirstlane")
+        || name.contains("writelane")
+        || name.contains("permlane")
+        || name.starts_with("v_mbcnt")
+        || name.starts_with("s_bcnt")
+        || name.starts_with("s_ff")
+        || name.starts_with("s_flbit")
+        || matches!(&inst.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some())
+}
+
+fn skips_left_out(p: &Program, deep: bool, keep_quiet: bool) -> Option<Program> {
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -1693,16 +1756,28 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         Some(inside)
     };
-    let which = (0..n)
+    let mut kept = false;
+    let which: Vec<(usize, usize)> = (0..n)
         .filter_map(|b| {
             let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
                 return None;
             };
-            let skip = || is_mark(p, b) && skipped(b, taken, not_taken).is_some();
+            let mut skip = || {
+                let Some(inside) = is_mark(p, b).then(|| skipped(b, taken, not_taken)).flatten() else {
+                    return false;
+                };
+                let meets = !keep_quiet
+                    || (0..n).any(|x| inside[x] && p.blocks[x].insts.iter().any(may_meet));
+                kept |= !meets;
+                meets
+            };
             let next = early_out_continuation(p, b).or_else(|| skip().then_some(not_taken))?;
             Some((b, next))
         })
         .collect();
+    if keep_quiet && !kept {
+        return None;
+    }
     strip(p, which)
 }
 
@@ -2620,5 +2695,42 @@ mod worker_unwind {
         });
         assert_eq!(result, (42, true));
         assert_eq!(modes(), [false; 4]);
+    }
+}
+
+#[cfg(test)]
+mod reflection_fill_tests {
+    use super::*;
+
+    /// A program of the length of 71883e40620a567a with its fill test and, maybe, a
+    /// `s_mov_b32 s46, 2` at `made`.
+    fn program(made: Option<usize>) -> Vec<u8> {
+        let mut code: Vec<u8> = std::iter::repeat_n(0xBF80_0000u32.to_le_bytes(), 8512 / 4).flatten().collect();
+        let mut put = |at: usize, w: u32| code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        for (k, w) in [0xD834_0D04, 0x0000_0C13, 0x7DA6_0EFF, 0x0000_0080].into_iter().enumerate() {
+            put(0x478 + 4 * k, w);
+        }
+        if let Some(at) = made {
+            put(at, 0xBEAE_0382); // s_mov_b32 s46, 2
+        }
+        put(8508, 0xBF81_0000); // s_endpgm
+        code
+    }
+
+    fn reads_ratio(code: &[u8]) -> bool {
+        let p = build(code, true, 64).expect("IR");
+        let test = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == 0x480).expect("test");
+        test.read(Reg::S(46)).is_some()
+    }
+
+    #[test]
+    fn the_fill_test_reads_the_ratio_only_as_its_code_made_it() {
+        if !crate::emit::key::audit(crate::emit::key::Audit::A14B1) {
+            return;
+        }
+        assert!(reads_ratio(&program(Some(0x190))));
+        // made elsewhere, or not at all: the test keeps its own operands
+        assert!(!reads_ratio(&program(Some(0x200))));
+        assert!(!reads_ratio(&program(None)));
     }
 }

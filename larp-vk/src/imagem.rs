@@ -158,14 +158,14 @@ impl Base {
             Ok(Some(Medida { tamanho: n.size, alinha: n.alignment, tipos: n.memory_type_bits }))
         })
     }
-    /// Sem memória: quem chama a liga antes do primeiro uso.
+    /// Com o que ela pede de memória: o mesmo para toda imagem desta descrição.
     /// # Safety
-    /// Quem chama destrói a imagem.
-    pub unsafe fn imagem_nua(&self, p: Pedido, mais: vk::ImageCreateFlags) -> R<Imagem> {
-        self.mede(&p, mais)?;
+    /// Sem memória: quem chama a liga antes do primeiro uso e destrói a imagem.
+    pub unsafe fn imagem_medida(&self, p: Pedido, mais: vk::ImageCreateFlags) -> R<(Imagem, Medida)> {
+        let medida = self.mede(&p, mais)?;
         self.descreve(&p, mais, |i, f| {
             // SAFETY: a placa aceita a descrição.
-            Ok(Imagem { imagem: unsafe { self.dev.create_image(i, None)? }, pedaco: None, formato: f, pedido: p })
+            Ok((Imagem { imagem: unsafe { self.dev.create_image(i, None)? }, pedaco: None, formato: f, pedido: p }, medida))
         })
     }
 
@@ -174,11 +174,10 @@ impl Base {
     pub unsafe fn imagem(&self, m: &Memoria, p: Pedido) -> R<Imagem> {
         // SAFETY: a imagem é ligada à memória antes de sair daqui.
         unsafe {
-            let mut i = self.imagem_nua(p, vk::ImageCreateFlags::empty())?;
-            let n = self.dev.get_image_memory_requirements(i.imagem);
+            let (mut i, n) = self.imagem_medida(p, vk::ImageCreateFlags::empty())?;
             // Alvos são os últimos que o sistema deve tirar da placa.
             let prioridade = if p.alvo || p.profundidade || p.escrita { 1.0 } else { 0.5 };
-            let pedaco = m.pega_em(n.memory_type_bits, Lugar::Placa, Classe::Imagem, n.size, n.alignment, prioridade).map_err(|e| {
+            let pedaco = m.pega_em(n.tipos, Lugar::Placa, Classe::Imagem, n.tamanho, n.alinha, prioridade).map_err(|e| {
                 self.dev.destroy_image(i.imagem, None);
                 format!("memória da imagem: {e:?}")
             })?;

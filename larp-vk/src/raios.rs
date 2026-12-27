@@ -82,9 +82,27 @@ pub struct Medida {
     pub em: u64,
 }
 /// Uma construção guardada. `i` fica sem as geometrias até a hora de gravar.
-pub(crate) struct Obra {
+/// As construções guardadas; os vetores ficam de um comando para o outro.
+#[derive(Default)]
+pub(crate) struct Obras {
+    pub(crate) fila: Vec<Obra>,
     gs: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
     faixas: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+}
+impl Obras {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fila.is_empty()
+    }
+    pub(crate) fn clear(&mut self) {
+        self.fila.clear();
+        self.gs.clear();
+        self.faixas.clear();
+    }
+}
+
+pub(crate) struct Obra {
+    /// O trecho dela em `Obras::gs` e `Obras::faixas`.
+    de: std::ops::Range<usize>,
     i: vk::AccelerationStructureBuildGeometryInfoKHR<'static>,
     medida: Option<Medida>,
 }
@@ -98,21 +116,27 @@ impl Lista<'_> {
     /// a consulta de `medida` é só desta lista.
     pub unsafe fn constroi(&mut self, g: &[Geometria], op: u32, para: vk::AccelerationStructureKHR, de: Option<vk::AccelerationStructureKHR>, rascunho: u64, medida: Option<Medida>) {
         use vk::BuildAccelerationStructureModeKHR as M;
-        let (gs, faixas): (Vec<_>, Vec<_>) = g.iter().map(traduz).unzip();
         if self.obras.is_empty() || self.tem_esperas() {
             self.fecha_passe();
         }
         let i = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(tipo(g)).flags(opcoes(op)).mode(if de.is_some() { M::UPDATE } else { M::BUILD }).src_acceleration_structure(de.unwrap_or_default()).dst_acceleration_structure(para).scratch_data(vk::DeviceOrHostAddressKHR { device_address: rascunho });
-        self.guarda_obra(Obra { gs, faixas, i, medida });
+        let de = self.obras.gs.len();
+        for (g, faixa) in g.iter().map(traduz) {
+            self.obras.gs.push(g);
+            self.obras.faixas.push(faixa);
+        }
+        self.guarda_obra(Obra { de: de..self.obras.gs.len(), i, medida });
     }
     /// Grava as construções guardadas e, depois delas, os tamanhos pedidos.
     pub(crate) fn solta_obras(&mut self) {
         if self.obras.is_empty() {
             return;
         }
-        let obras = std::mem::take(&mut self.obras);
-        let infos: Vec<_> = obras.iter().map(|o| o.i.geometries(&o.gs)).collect();
-        let faixas: Vec<&[_]> = obras.iter().map(|o| &o.faixas[..]).collect();
+        let mut guardadas = std::mem::take(&mut self.obras);
+        let obras = &guardadas.fila;
+        // Os ponteiros só agora, depois do último crescimento dos vetores.
+        let infos: Vec<_> = obras.iter().map(|o| o.i.geometries(&guardadas.gs[o.de.clone()])).collect();
+        let faixas: Vec<&[_]> = obras.iter().map(|o| &guardadas.faixas[o.de.clone()]).collect();
         let (d, c) = (&self.b.dev, self.c);
         // SAFETY: a de `constroi`, fora de um passe.
         unsafe { self.b.raios.cmd_build_acceleration_structures(c, &infos, &faixas) };
@@ -142,8 +166,10 @@ impl Lista<'_> {
                 d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().memory_barriers(&depois));
             }
         }
-        self.obras = obras;
-        self.obras.clear();
+        drop(infos);
+        drop(faixas);
+        guardadas.clear();
+        self.obras = guardadas;
     }
     /// # Safety
     /// `para` tem ao menos o tamanho de `de`, ou o compactado dela.

@@ -73,7 +73,7 @@ fn main() {
         l.indices(dados.buffer, 64, vk::IndexType::UINT16);
         l.endereco(false, 1, dados.endereco);
         l.tabela(false, 2, 700);
-        let mut ret = |l: &mut Lista, rect: [f32; 4], z: f32, cor: [f32; 4], qual: u32| {
+        let ret = |l: &mut Lista, rect: [f32; 4], z: f32, cor: [f32; 4], qual: u32| {
             l.constantes(false, 0, 0, &[rect[0], rect[1], rect[2], rect[3], z].map(f32::to_bits));
             l.constantes(false, 3, 0, &[cor[0].to_bits(), cor[1].to_bits(), cor[2].to_bits(), cor[3].to_bits(), qual]);
             l.desenha_indices(6, 1, 0, 0, 0);

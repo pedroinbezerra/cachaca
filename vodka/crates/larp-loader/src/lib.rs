@@ -48,9 +48,30 @@ pub use crash::{
     report_unhandled_crashes, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };
 pub use parachute_guard::enable_parachute_guard;
+/// The first `byte` of `code` at or after `from`, sixteen compared at once:
+/// the searches of title code at load walk some 95 MB.
+pub(crate) fn find_byte(code: &[u8], from: usize, byte: u8) -> Option<usize> {
+    use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+    let rest = code.get(from..)?;
+    let mut chunks = rest.chunks_exact(16);
+    let mut at = from;
+    for chunk in &mut chunks {
+        // SAFETY: 16 bytes of the slice; SSE2 is part of x86-64.
+        let hits = unsafe {
+            let data = _mm_loadu_si128(chunk.as_ptr().cast());
+            _mm_movemask_epi8(_mm_cmpeq_epi8(data, _mm_set1_epi8(byte as i8)))
+        };
+        if hits != 0 {
+            return Some(at + hits.trailing_zeros() as usize);
+        }
+        at += 16;
+    }
+    chunks.remainder().iter().position(|&b| b == byte).map(|i| at + i)
+}
+
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
-pub use paginas::juntar_codigo;
+pub use paginas::{juntar_codigo, juntar_dados, mudar_de_lugar, trocar_por_ram, pedir_grandes};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
@@ -71,3 +92,18 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
+#[cfg(test)]
+mod find_byte_tests {
+    #[test]
+    fn finds_what_position_finds() {
+        let mut code = [0u8; 61];
+        for at in [0, 15, 16, 33, 48, 60] {
+            code[at] = 0x65;
+        }
+        for from in 0..=code.len() + 1 {
+            let expected = code.get(from..).and_then(|c| c.iter().position(|&b| b == 0x65)).map(|i| from + i);
+            assert_eq!(super::find_byte(&code, from, 0x65), expected, "{from}");
+        }
+    }
+}

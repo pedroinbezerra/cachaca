@@ -62,6 +62,8 @@ impl Regiao {
 }
 impl Drop for Regiao {
     fn drop(&mut self) {
+        // Antes de o endereço poder ser de outro buffer.
+        larp_vk::raiz::buffer_saiu();
         let eu = std::ptr::from_mut(self);
         for e in self.paginas().filter_map(|p| entrada(p, false)) {
             let _ = e.compare_exchange(eu, null_mut(), AcqRel, Relaxed);
@@ -104,6 +106,8 @@ pub enum Novo {
     Bytes { _dono: IUnknown, buffer: vk::Buffer, tamanho: u64 },
 }
 static NOVOS: Mutex<Livre<Vec<Novo>>> = Mutex::new(Livre(Vec::new()));
+/// O vetor de um preparo que a placa terminou, para o próximo.
+static SOBRA: Mutex<Livre<Vec<Novo>>> = Mutex::new(Livre(Vec::new()));
 pub fn anota(n: Novo) {
     let mut v = NOVOS.lock().unwrap();
     v.0.push(n);
@@ -133,9 +137,30 @@ pub struct Preparos(Vec<Novo>);
 unsafe impl Send for Preparos {}
 
 pub fn preparos() -> Option<Preparos> {
-    let mut v = std::mem::take(&mut NOVOS.lock().unwrap().0);
-    drop(separa(&mut v));
-    (!v.is_empty()).then_some(Preparos(v))
+    let v = {
+        let mut n = NOVOS.lock().unwrap();
+        if n.0.is_empty() {
+            return None;
+        }
+        std::mem::replace(&mut n.0, std::mem::take(&mut SOBRA.lock().unwrap().0))
+    };
+    let mut p = Preparos(v);
+    drop(separa(&mut p.0));
+    (!p.0.is_empty()).then_some(p)
+}
+impl Drop for Preparos {
+    fn drop(&mut self) {
+        let mut v = std::mem::take(&mut self.0);
+        // Solta os recursos fora das travas.
+        v.clear();
+        // O de uma carga grande não fica.
+        if v.capacity() <= 1024 {
+            let mut s = SOBRA.lock().unwrap();
+            if s.0.capacity() < v.capacity() {
+                s.0 = v;
+            }
+        }
+    }
 }
 
 impl Preparos {
@@ -157,6 +182,9 @@ impl Preparos {
                     Novo::Imagem { recurso: r, zera } => {
                         let Corpo::Imagem(i) = &recurso(r).corpo else { continue };
                         let faixa = vk::ImageSubresourceRange { aspect_mask: partes(i.formato), level_count: vk::REMAINING_MIP_LEVELS, layer_count: vk::REMAINING_ARRAY_LAYERS, ..Default::default() };
+                        if muda.is_empty() {
+                            muda.reserve(self.0.len());
+                        }
                         muda.push(vk::ImageMemoryBarrier2::default().src_stage_mask(S::TRANSFER).src_access_mask(A::TRANSFER_WRITE).dst_stage_mask(S::ALL_COMMANDS).dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE).new_layout(vk::ImageLayout::GENERAL).image(i.imagem).subresource_range(faixa));
                         if *zera {
                             limpa.push((i.imagem, faixa));
@@ -165,7 +193,9 @@ impl Preparos {
                 }
             }
             // Primeiro a memória, depois as imagens que podem estar nela.
-            d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().image_memory_barriers(&muda));
+            if !muda.is_empty() {
+                d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().image_memory_barriers(&muda));
+            }
             for &(i, f) in &limpa {
                 if f.aspect_mask == P::COLOR {
                     d.cmd_clear_color_image(c, i, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[f]);

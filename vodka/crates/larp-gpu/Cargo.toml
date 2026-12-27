@@ -17,6 +17,8 @@ smallvec = "1.16"
 larp-formats.workspace = true
 # Not in the workspace's Cargo.toml: that file is part of the shader cache's identity.
 larp-overlay = { path = "../larp-overlay" }
+# A chave do modo de desenvolvedor.
+diagnostico = { path = "../../../diagnostico" }
 larp-pipeline.workspace = true
 # Vulkan on vkd3d-proton's own device (`src/vk.rs`; MIT OR Apache-2.0).
 ash = "0.38"

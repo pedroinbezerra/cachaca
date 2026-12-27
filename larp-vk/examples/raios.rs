@@ -29,9 +29,9 @@ fn main() {
         let em = 700 << 20;
         fila.liga(&b, &[(es, vec![(em, 1 << 20, Some((p.memoria, p.inicio)))])], &[], &[(cerca.0, 1)]).unwrap();
         let (baixo, _) = b.estrutura(eb, 0, tb.estrutura, false).unwrap();
-        let (menor, end_menor) = b.estrutura(eb, (512 << 10), tb.estrutura, false).unwrap();
+        let (menor, end_menor) = b.estrutura(eb, 512 << 10, tb.estrutura, false).unwrap();
         let (par, end_par) = b.estrutura(eb, 768 << 10, tb.estrutura, false).unwrap();
-        let (topo, end_topo) = b.estrutura(eb, (256 << 10), tt.estrutura, true).unwrap();
+        let (topo, end_topo) = b.estrutura(eb, 256 << 10, tt.estrutura, true).unwrap();
         let end_baixo = b.raios.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(baixo));
         let poe = |onde: u64| for (i, (x, z)) in [(-0.5f32, 0f32), (0.5, 2.)].into_iter().enumerate() {
             let q = d.dados.add(512 + i * 64);

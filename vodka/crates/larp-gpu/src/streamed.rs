@@ -156,6 +156,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
     }
+    crate::atalho::montado(&chunks);
     give_up(&given);
 }
 
@@ -175,6 +176,10 @@ fn give_up(pages: &[(usize, usize)]) {
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
     for &(a, b) in pages {
         let len = b - a;
+        // The card's own memory: there is no RAM to give back.
+        if crate::atalho::dentro(a, len) {
+            continue;
+        }
         // SAFETY: committed pages of a chunk the title just placed that
         // hold only loaded textures' bytes, which are on the card now and
         // which nothing reads here again (above).
@@ -218,17 +223,47 @@ pub enum Release {
     InMap,
 }
 
+thread_local! {
+    /// The block whose release [`released`] told `crate::texevents` of, from
+    /// then until the title's function returns ([`release_done`]).
+    static TOLD_BLOCK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The allocator takes back the block `[at, at + len)`: whether
+/// `crate::texevents` was told of exactly it, on this thread, by the release
+/// under way. Answers yes once.
+pub(crate) fn already_told(at: usize, len: usize) -> bool {
+    let told = len != 0 && TOLD_BLOCK.get() == (at, len);
+    if told {
+        TOLD_BLOCK.set((0, 0));
+    }
+    told
+}
+
+/// The title's function that gives a chunk back has returned.
+pub fn release_done() {
+    TOLD_BLOCK.set((0, 0));
+}
+
 /// The title gives the physical chunk at `title` (window A), `size` bytes,
 /// back to the pager: what is final there stops being so. Called before
 /// the title's function runs, so before the range can be handed out again.
 pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     let _zone = larp_tracy::zone_fine!("streamed: released");
     // Textures the title placed there leave `crate::texevents`.
-    crate::texevents::released(windows.bound(title), size.max(1));
+    let start = windows.bound(title);
+    // A chunk of whole pages comes back to the allocator as a block, which
+    // would tell the same again with its locks held: told here to the
+    // block's end, and not there (`already_told`).
+    let block = match how {
+        Release::Chunk => crate::pager::block_len(size),
+        _ => None,
+    };
+    crate::texevents::released(start, block.unwrap_or(size.max(1)));
+    TOLD_BLOCK.set(block.map_or((0, 0), |len| (start, len)));
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[1].fetch_add(1, Relaxed);
-    let start = windows.bound(title);
     crate::finals::end(
         start,
         start.saturating_add(size.max(1)),

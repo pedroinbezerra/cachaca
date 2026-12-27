@@ -36,7 +36,7 @@ const FOUND_STALE_ASKS: u32 = 256;
 /// opened, remapped, written through a journal update, or aliased.
 const REGION_BUCKETS: usize = 1 << 20; // 64 GiB of 64 KiB blocks before two share a bucket
 static REGION_EPOCHS: [AtomicU64; REGION_BUCKETS] =
-    [const { AtomicU64::new(1) }; REGION_BUCKETS];
+    [const { AtomicU64::new(0) }; REGION_BUCKETS];
 
 #[inline]
 fn region_shift() -> usize {
@@ -166,13 +166,13 @@ fn journal_shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, crate
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
+            let started = diagnostico::Relogio::agora();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, shard as u64);
             let g = lock.read().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[1].fetch_add(us, Ordering::Relaxed);
+            diagnostico::soma(&LOCK_WAITS[1], us);
             if us >= 100 {
-                LOCK_WAITS[3].fetch_add(1, Ordering::Relaxed);
+                diagnostico::soma(&LOCK_WAITS[3], 1);
             }
             g
         }
@@ -187,13 +187,13 @@ fn journal_shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, cra
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
+            let started = diagnostico::Relogio::agora();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, shard as u64);
             let g = lock.write().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[1].fetch_add(us, Ordering::Relaxed);
+            diagnostico::soma(&LOCK_WAITS[1], us);
             if us >= 100 {
-                LOCK_WAITS[3].fetch_add(1, Ordering::Relaxed);
+                diagnostico::soma(&LOCK_WAITS[3], 1);
             }
             g
         }
@@ -765,6 +765,31 @@ fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
     ask_run(b, covered);
 }
 
+/// The 2 MiB windows of title memory (below 1 TiB) ever asked about here, a bit each.
+static ASKED_WINDOWS: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
+const WINDOW_SHIFT: usize = 21;
+
+/// Whether the 2 MiB window at `at` holds memory copied by its written pages.
+pub fn window_asked(at: usize) -> bool {
+    let w = at >> WINDOW_SHIFT;
+    ASKED_WINDOWS.get(w / 64).is_some_and(|bits| bits.load(Ordering::Relaxed) >> (w % 64) & 1 != 0)
+}
+
+/// How many windows were ever asked about.
+pub fn windows_asked() -> u32 {
+    ASKED_WINDOWS.iter().map(|bits| bits.load(Ordering::Relaxed).count_ones()).sum()
+}
+
+fn note_windows(start: usize, end: usize) {
+    for w in start >> WINDOW_SHIFT..=(end - 1) >> WINDOW_SHIFT {
+        if let Some(bits) = ASKED_WINDOWS.get(w / 64)
+            && bits.load(Ordering::Relaxed) >> (w % 64) & 1 == 0
+        {
+            bits.fetch_or(1 << (w % 64), Ordering::Relaxed);
+        }
+    }
+}
+
 /// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for page range `[first, last)`
 /// while caller holds `lock_write_watch(first * PAGE, last * PAGE)`.
 fn query_write_watch_locked(
@@ -781,6 +806,7 @@ fn query_write_watch_locked(
     if needed == 0 {
         return Some(Vec::new());
     }
+    note_windows(first * PAGE, last * PAGE);
     thread_local! {
         static FOUND: std::cell::RefCell<(Vec<usize>, u32)> =
             const { std::cell::RefCell::new((Vec::new(), 0)) };
@@ -1824,13 +1850,13 @@ fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
+            let started = diagnostico::Relogio::agora();
             let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
             let g = GUARDS.read().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[0].fetch_add(us, Ordering::Relaxed);
+            diagnostico::soma(&LOCK_WAITS[0], us);
             if us >= 100 {
-                LOCK_WAITS[2].fetch_add(1, Ordering::Relaxed);
+                diagnostico::soma(&LOCK_WAITS[2], 1);
             }
             g
         }
@@ -1844,13 +1870,13 @@ fn guards_mut() -> std::sync::RwLockWriteGuard<'static, Guards> {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
+            let started = diagnostico::Relogio::agora();
             let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
             let g = GUARDS.write().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[0].fetch_add(us, Ordering::Relaxed);
+            diagnostico::soma(&LOCK_WAITS[0], us);
             if us >= 100 {
-                LOCK_WAITS[2].fetch_add(1, Ordering::Relaxed);
+                diagnostico::soma(&LOCK_WAITS[2], 1);
             }
             g
         }
@@ -2248,7 +2274,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     wait_off_lock_open_range(from, to);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
-        PROTECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        diagnostico::soma(&PROTECTED, 1);
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
         crate::vmcalls::timed(
@@ -2300,6 +2326,9 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     // takes them in). With no block noted clean there is none to note
     // written: a frame reset maps some 28,000 views, of 5 to 33 or more
     // blocks each, whose aliases are not looked up then.
+    if guards_read().clean.is_empty() {
+        return;
+    }
     let mut g = guards_mut();
     if g.clean.is_empty() {
         return;
@@ -2310,7 +2339,7 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
             PUBLISHED.clear(block);
             g.dirty.insert(block);
             bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
-            ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            diagnostico::soma(&ALIASES[1], 1);
         }
     });
 }
@@ -2383,7 +2412,7 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
 pub(crate) static PROTECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn set_block(block: usize, protection: u32) -> bool {
-    PROTECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::soma(&PROTECTED, 1);
     use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
@@ -2404,11 +2433,11 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
         }
         let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
         if aliases.len() >= MANY_VIEWS {
-            ALIASES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            diagnostico::soma(&ALIASES[2], 1);
             continue;
         }
         if !aliases.is_empty() && !g.alias_of.contains_key(&block) {
-            ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            diagnostico::soma(&ALIASES[0], 1);
         }
         for alias in aliases {
             let a = alias / BLOCK;
@@ -2625,7 +2654,7 @@ fn open_blocks(mut to_open: Vec<usize>) {
 
 /// Sets blocks `[from, to)`'s protection in one call; true if it was set.
 fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
-    PROTECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::soma(&PROTECTED, 1);
     use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
@@ -2877,7 +2906,7 @@ pub fn title_memory_view_short(why: ViewShort, n: usize) {
         ViewShort::Placeholders => 10,
         ViewShort::Joined => 11,
     };
-    VIEW_CALLS[i].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::soma(&VIEW_CALLS[i], n as u64);
 }
 /// The runtime's views of title memory alive now.
 pub(crate) static VIEWS_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2887,17 +2916,16 @@ pub(crate) static VIEWS_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 pub fn title_memory_view_call(map: bool, pages: usize, alive: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let i = if map { 0 } else { 2 };
-    VIEW_CALLS[i].fetch_add(1, Relaxed);
-    VIEW_CALLS[i + 1].fetch_add(pages as u64, Relaxed);
+    diagnostico::soma(&VIEW_CALLS[i], 1);
+    diagnostico::soma(&VIEW_CALLS[i + 1], pages as u64);
     VIEWS_ALIVE.store(alive as u64, Relaxed);
 }
 
 /// The runtime took a view away for a part of it only and maps `again`
 /// pages of it again where they were.
 pub fn title_memory_view_cut(again: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    VIEW_CALLS[4].fetch_add(1, Relaxed);
-    VIEW_CALLS[5].fetch_add(again as u64, Relaxed);
+    diagnostico::soma(&VIEW_CALLS[4], 1);
+    diagnostico::soma(&VIEW_CALLS[5], again as u64);
 }
 
 thread_local! {
@@ -2945,14 +2973,14 @@ fn install_gap() {
                 s = spans_wait(s, crate::stall::Doing::Handler, at);
             }
             drop(s);
-            VIEW_CALLS[6].fetch_add(1, Relaxed);
+            diagnostico::soma(&VIEW_CALLS[6], 1);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Looked at under the spans' lock: no change begins meanwhile.
         let again = accessible(at, what == WRITE);
         drop(s);
         if again {
-            VIEW_CALLS[7].fetch_add(1, Relaxed);
+            diagnostico::soma(&VIEW_CALLS[7], 1);
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             EXCEPTION_CONTINUE_SEARCH
@@ -2969,12 +2997,12 @@ fn install_gap() {
 /// ([`title_memory_remapping`]).
 pub struct Remapping {
     _held: Span,
-    since: std::time::Instant,
+    since: diagnostico::Relogio,
 }
 
 impl Drop for Remapping {
     fn drop(&mut self) {
-        REMAPS[2].fetch_add(self.since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        diagnostico::soma(&REMAPS[2], self.since.elapsed().as_micros() as u64);
         CHANGING.set(CHANGING.get().saturating_sub(1));
     }
 }
@@ -2993,10 +3021,16 @@ impl Drop for Remapping {
 pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     use std::sync::atomic::Ordering::Relaxed;
     install_gap();
-    CHANGED[0].fetch_min(at, Relaxed);
-    CHANGED[1].fetch_max(at.saturating_add(len), Relaxed);
+    // Read first: the bounds stop growing early, and every mapping thread
+    // passes here.
+    if at < CHANGED[0].load(Relaxed) {
+        CHANGED[0].fetch_min(at, Relaxed);
+    }
+    if at.saturating_add(len) > CHANGED[1].load(Relaxed) {
+        CHANGED[1].fetch_max(at.saturating_add(len), Relaxed);
+    }
     CHANGING.set(CHANGING.get() + 1);
-    let started = std::time::Instant::now();
+    let started = diagnostico::Relogio::agora();
     let held = {
         let end = at.saturating_add(len);
         let mut s = spans();
@@ -3013,11 +3047,11 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         }
         Span(id, true)
     };
-    REMAPS[0].fetch_add(1, Relaxed);
-    REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    diagnostico::soma(&REMAPS[0], 1);
+    diagnostico::soma(&REMAPS[1], started.elapsed().as_micros() as u64);
     Remapping {
         _held: held,
-        since: std::time::Instant::now(),
+        since: diagnostico::Relogio::agora(),
     }
 }
 
@@ -3500,6 +3534,29 @@ mod watch_tests {
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
     };
+
+    #[test]
+    fn asked_windows_are_noted_and_unwatched_memory_is_taken_whole() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 8 << 20;
+        // Below 1 TiB, as title memory is.
+        for (at, kind, watched) in [(0x20_0000_0000usize, 0x20_0000, true), (0x21_0000_0000, 0, false)] {
+            // SAFETY: a fresh allocation of this test, let go at its end.
+            unsafe {
+                let p = VirtualAlloc(at as *const _, LEN, MEM_RESERVE | MEM_COMMIT | kind, PAGE_READWRITE).cast::<u8>();
+                assert_eq!(p as usize, at);
+                assert!(!window_asked(at));
+                p.add(PAGE).write_volatile(1);
+                let mut out = Vec::new();
+                let answer = writes_into(at, at + 2 * PAGE, &mut out);
+                assert_eq!(answer.is_some(), watched);
+                assert_eq!(out.iter().any(|w| w.0 == at / PAGE + 1), watched);
+                assert!(window_asked(at) && windows_asked() > 0);
+                assert!(!window_asked(at + LEN / 2));
+                VirtualFree(p.cast(), 0, MEM_RELEASE);
+            }
+        }
+    }
 
     #[test]
     fn page_bits_sparse_addresses_and_boundaries() {

@@ -184,7 +184,11 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.keys.insert(key.to_owned()) {
-        noted.fresh.push((key.to_owned(), record.body()));
+        // A creation the files hold already (once a save has indexed them) is
+        // not kept until the next save. Never wait for a save under way.
+        if !DISK.try_lock().is_ok_and(|disk| disk.as_ref().is_some_and(|disk| disk.keys.contains(key))) {
+            noted.fresh.push((key.to_owned(), record.body()));
+        }
         for s in shaders {
             if noted.shaders.insert(s.hash.clone()) {
                 noted.fresh_shaders.push(Arc::clone(s));
@@ -250,7 +254,11 @@ const IO_BUFFER: usize = 1024 * 1024;
 
 /// A missing file has no entries. Propagate other errors so a subsequent
 /// save retries the scan before truncating either file.
-fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> io::Result<(HashSet<String>, u64)> {
+fn index_file(
+    path: &Path,
+    tag: &[u8; 8],
+    key: impl FnMut(&[u8]) -> Option<String>,
+) -> io::Result<(HashSet<String>, u64)> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((HashSet::new(), 0)),
@@ -263,7 +271,7 @@ fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> i
 fn index_records(
     input: impl Read,
     tag: &[u8; 8],
-    key: fn(&[u8]) -> Option<String>,
+    mut key: impl FnMut(&[u8]) -> Option<String>,
 ) -> io::Result<(HashSet<String>, u64)> {
     let mut keys = HashSet::new();
     let whole = read_records(input, tag, |body| {
@@ -325,10 +333,8 @@ fn read_records(
 }
 
 fn load_disk(dir: &Path) -> io::Result<Disk> {
-    let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
-    let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
-        Some(blake3::hash(body).to_hex()[..16].to_owned())
-    })?;
+    let (keys, whole) = index_file(&dir.join(FILE), TAG, indexer())?;
+    let (shaders, shaders_whole) = index_shaders(&dir.join(SHADERS_FILE))?;
     Ok(Disk {
         keys,
         whole,
@@ -337,6 +343,33 @@ fn load_disk(dir: &Path) -> io::Result<Disk> {
         quads: read_keys(&dir.join(QUADS_FILE)),
         drawn: read_keys(&dir.join(DRAWN_FILE)),
     })
+}
+
+fn shader_key(body: &[u8]) -> Option<String> {
+    Some(blake3::hash(body).to_hex()[..16].to_owned())
+}
+
+/// What the listing hashed of a store it mapped: the path, the keys and the
+/// length of the whole records, taken by the first save's index.
+static LISTED_SHADERS: Mutex<Option<(std::path::PathBuf, HashSet<String>, u64)>> = Mutex::new(None);
+
+/// [`index_file`] of the shader store, hashing only what lies past what the
+/// listing hashed already (that part of a mapped file is neither cut nor
+/// written over, [`MAPPED_END`]).
+fn index_shaders(path: &Path) -> io::Result<(HashSet<String>, u64)> {
+    let listed = LISTED_SHADERS.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(at, ..)| at == path);
+    if let Some((_, mut keys, whole)) = listed {
+        let mut file = std::fs::File::open(path)?;
+        if file.metadata()?.len() >= whole {
+            file.seek(SeekFrom::Start(whole))?;
+            // The records' reader wants the tag before them.
+            let tail = SHADERS_TAG.chain(BufReader::with_capacity(IO_BUFFER, file));
+            let (more, read) = index_records(tail, SHADERS_TAG, shader_key)?;
+            keys.extend(more);
+            return Ok((keys, whole + read - SHADERS_TAG.len() as u64));
+        }
+    }
+    index_file(path, SHADERS_TAG, shader_key)
 }
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
@@ -674,7 +707,11 @@ fn map_shaders(path: &Path) -> Option<Arc<Mapped>> {
 
 /// [`parse_shaders`] over a mapping of whole records: the same entries, kept
 /// as places in it.
-fn index_mapped(map: &Arc<Mapped>, needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShader> {
+fn index_mapped(
+    map: &Arc<Mapped>,
+    needed: Option<&HashSet<&str>>,
+    mut every: impl FnMut(&str),
+) -> HashMap<String, StoredShader> {
     let bytes = map.bytes();
     let mut records = Vec::new();
     let mut at = SHADERS_TAG.len();
@@ -703,6 +740,7 @@ fn index_mapped(map: &Arc<Mapped>, needed: Option<&HashSet<&str>>) -> HashMap<St
     for ((from, len), hash) in records.into_iter().zip(hashes) {
         let hex = hash.to_hex();
         let key = &hex[..16];
+        every(key);
         if needed.is_none_or(|keys| keys.contains(key)) {
             let container = ContainerBytes::Mapped { map: Arc::clone(map), from, len };
             stored.insert(key.to_owned(), StoredShader::Mapped(hash, Some(container)));
@@ -830,7 +868,12 @@ fn load_containers(needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShad
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
     let path = dir.join(SHADERS_FILE);
     if let Some(map) = map_shaders(&path) {
-        return index_mapped(&map, needed);
+        let mut keys = HashSet::new();
+        let stored = index_mapped(&map, needed, |key| {
+            keys.insert(key.to_owned());
+        });
+        *LISTED_SHADERS.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, keys, map.len as u64));
+        return stored;
     }
     let Ok(file) = std::fs::File::open(path) else { return HashMap::new() };
     parse_shaders(BufReader::with_capacity(IO_BUFFER, file), needed).unwrap_or_default().0
@@ -853,6 +896,24 @@ mod replay_tests {
         assert_eq!(*full, hash);
         assert_eq!(body, bytes);
         body
+    }
+
+    #[test]
+    fn a_store_the_listing_hashed_is_indexed_from_where_it_ended() {
+        let path = std::env::temp_dir().join(format!("larp-shader-index-{}", std::process::id()));
+        let mut file = SHADERS_TAG.to_vec();
+        push(&mut file, b"listed");
+        let listed = file.len() as u64;
+        push(&mut file, b"appended");
+        let whole = file.len() as u64;
+        file.extend_from_slice(&[9, 0, 0, 0, 1]);
+        std::fs::write(&path, &file).unwrap();
+        let full = index_file(&path, SHADERS_TAG, shader_key).unwrap();
+        assert_eq!(full.1, whole);
+        let keys = HashSet::from([shader_key(b"listed").unwrap()]);
+        *LISTED_SHADERS.lock().unwrap() = Some((path.clone(), keys, listed));
+        assert_eq!(index_shaders(&path).unwrap(), full);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -934,7 +995,7 @@ mod replay_tests {
         let mut pipelines = TAG.to_vec();
         push(&mut pipelines, b"");
         push(&mut pipelines, &Record::new(false).body());
-        let (keys, saved) = index_records(pipelines.as_slice(), TAG, indexed_key).unwrap();
+        let (keys, saved) = index_records(pipelines.as_slice(), TAG, indexer()).unwrap();
         assert!(keys.is_empty());
         assert_eq!(saved, TAG.len() as u64);
     }
@@ -1217,14 +1278,24 @@ fn record_key(shaders: &[(&str, String)], graphics: Option<&GraphicsState>) -> S
     super::make::key_of(shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
 }
 
-/// The save index reuses the record buffer. Decode directly from that borrow.
-fn indexed_key(body: &[u8]) -> Option<String> {
-    let (shaders, bytes) = header(body)?;
-    let graphics = match bytes {
-        Some(bytes) => Some(Stream::decode(bytes)?),
-        None => None,
-    };
-    Some(record_key(&shaders, graphics.as_ref()))
+/// The save index's keys, record by record (the record buffer is reused). Tens
+/// of thousands of records share under two thousand states: each distinct one is
+/// decoded and put in text once.
+fn indexer() -> impl FnMut(&[u8]) -> Option<String> {
+    let mut states: HashMap<Box<[u8]>, Option<GraphicsState>> = HashMap::new();
+    move |body| {
+        let (shaders, bytes) = header(body)?;
+        let graphics = match bytes {
+            Some(bytes) => {
+                if !states.contains_key(bytes) {
+                    states.insert(Box::from(bytes), Stream::decode(bytes));
+                }
+                Some(states[bytes].as_ref()?)
+            }
+            None => None,
+        };
+        Some(record_key(&shaders, graphics))
+    }
 }
 
 fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
@@ -1358,7 +1429,7 @@ mod stream_tests {
 
         let (records, whole) = parse(&file);
         assert_eq!(whole, file.len() as u64);
-        let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+        let (keys, saved) = index_records(file.as_slice(), TAG, indexer()).unwrap();
         assert_eq!(saved, whole);
         assert_eq!(keys, records.iter().map(Listed::key).collect());
         drop(file);
@@ -1387,7 +1458,7 @@ mod stream_tests {
         assert!(records[0].graphics().is_none());
         assert_eq!(records[1].graphics().unwrap().describe(), GraphicsState::default().describe());
         assert_ne!(records[0].key(), records[1].key());
-        let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+        let (keys, saved) = index_records(file.as_slice(), TAG, indexer()).unwrap();
         assert_eq!(saved, file.len() as u64);
         assert_eq!(keys, HashSet::from([records[0].key(), records[1].key()]));
     }
@@ -1403,7 +1474,7 @@ mod stream_tests {
             push(&mut file, 3, Some(&mask));
             let (records, whole) = parse(&file);
             assert_eq!((records.len(), whole), (1, valid as u64));
-            let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+            let (keys, saved) = index_records(file.as_slice(), TAG, indexer()).unwrap();
             assert_eq!(saved, whole);
             assert_eq!(keys, HashSet::from([records[0].key()]));
         }
@@ -1458,7 +1529,7 @@ mod tests {
             bytes.extend_from_slice(&body);
         }
         let (records, whole) = parse(&bytes);
-        let (keys, saved) = index_records(bytes.as_slice(), TAG, indexed_key).unwrap();
+        let (keys, saved) = index_records(bytes.as_slice(), TAG, indexer()).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);

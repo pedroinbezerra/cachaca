@@ -440,6 +440,41 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
 /// newest warm spare survives, and under critical pressure none do.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    use std::sync::{OnceLock, mpsc};
+    // On the thread that presents, once a second, mid-frame: the trims below
+    // ask the system and release memory, so a thread of their own does them
+    // (`VODKA_AUD_15B4=0`: here, as before).
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        if std::env::var("VODKA_AUD_15B4").is_ok_and(|v| v.trim() == "0") {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let work = move || {
+            // SAFETY: lowers only this background thread's priority.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            while rx.recv().is_ok() {
+                second_now();
+            }
+        };
+        std::thread::Builder::new().name("larp-seconds".into()).spawn(work).ok().map(|_| tx)
+    });
+    match worker {
+        // (Full: the last second's is still running; this one is skipped.)
+        Some(tx) => {
+            let _ = tx.try_send(());
+        }
+        None => second_now(),
+    }
+}
+
+fn second_now() {
+    crate::atalho::segundo();
     let headroom = crate::pipeline::avail_memory_headroom();
     let ram = ram_pressure(low_ram(), headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
@@ -627,6 +662,20 @@ fn heap_name(kind: Kind, size: u64) -> String {
     format!("placed buffer heap {kind:?} gen={generation} bytes={size}")
 }
 
+/// Buffers only, and not zeroed: a piece is only taken by one who writes
+/// every byte before reading it (module comment), and a piece taken again is
+/// dirty already. Zeroing 128 MiB of upload heap in the card's memory was
+/// some 26 ms of the CPU writing over the bus. `VODKA_AUD_15B1=0` zeroes, as
+/// before.
+fn heap_flags() -> D3D12_HEAP_FLAGS {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("VODKA_AUD_15B1").map_or(true, |v| v.trim() != "0")) {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    } else {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+    }
+}
+
 // A zero reservation installs a whole spare. Failure to make a speculative
 // heap must never blacklist normal allocations.
 fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
@@ -648,7 +697,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: heap_flags(),
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
@@ -702,7 +751,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
 fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
-    COUNT[1].fetch_add(1, Ordering::Relaxed);
+    diagnostico::soma(&COUNT[1], 1);
 }
 
 // At moderate pressure keep the newly emptied heap in preference to a
@@ -750,7 +799,7 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
         crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        diagnostico::soma(&COUNT[3], 1);
         drop(h);
     }
 }
@@ -1346,11 +1395,11 @@ pub(crate) fn buffer(
         // out of the heap instead, so that nothing else is placed in it
         // while this buffer lives.
         std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
+        diagnostico::soma(&COUNT[2], 1);
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
-    COUNT[0].fetch_add(1, Ordering::Relaxed);
+    diagnostico::soma(&COUNT[0], 1);
     Some(buffer)
 }
 

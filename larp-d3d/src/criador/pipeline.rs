@@ -387,7 +387,7 @@ impl Pedido<'_> {
         let faz = |g: &Guardado, o: Origem| unsafe {
             if compute { b.compute_onda(o, &g.estagios[0].spv, layout, g.estagios[0].onda) } else { self.grafico(g, layout, o) }
         };
-        let t0 = std::time::Instant::now();
+        let t0 = diagnostico::Relogio::agora();
         let pronto = match corpo {
             Some([2, c @ ..]) if c.starts_with(&VERSAO.to_le_bytes()) => c.get(12..).and_then(le_binario).and_then(|g| {
                 let p = b.prontos(&g.binario).and_then(|p| faz(&g, Origem::Prontos(&p)));
@@ -428,7 +428,7 @@ impl Pedido<'_> {
                 soma = self::soma(soma, b"blocos");
             }
             let mut g = Guardado { estagios, binario: Vec::new(), soma };
-            let t1 = std::time::Instant::now();
+            let t1 = diagnostico::Relogio::agora();
             let antigo = ANTIGOS.lock().unwrap().as_mut().and_then(|m| m.remove(&marca));
             let igual = antigo.filter(|(s, _)| soma == s.unwrap_or_else(|| self.converte(a, true).map_or(0, |e| soma_dos(&e))));
             let p = igual.and_then(|(_, x)| {

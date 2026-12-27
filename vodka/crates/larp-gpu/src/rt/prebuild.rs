@@ -2,8 +2,7 @@
 //! paths opt in. The empty structure is always sized directly at startup.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
-#[cfg(feature = "diagnostics")]
+use std::hash::{BuildHasher, BuildHasherDefault};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -73,10 +72,31 @@ fn shape(inputs: &Inputs, geometries: &[Geometry]) -> Option<Key> {
     Some(key)
 }
 
+/// The layer's key hasher, fed a whole word at a time: a slice of words comes
+/// to it as bytes.
+#[derive(Default)]
+pub(super) struct Words(crate::descriptor::stage::KeyHasher);
+
+impl std::hash::Hasher for Words {
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.0.write_usize(x);
+    }
+}
+
 // The map compares full slices, including on hash collisions. The clock
 // shares their allocation and can sweep reference bits without rehashing.
 #[derive(Default)]
-struct Clock<S = RandomState> {
+struct Clock<S = BuildHasherDefault<Words>> {
     entries: HashMap<Arc<[u64]>, (Info, usize), S>,
     slots: Vec<(Arc<[u64]>, bool)>,
     hand: usize,
@@ -117,8 +137,10 @@ pub(super) struct Memo {
 
 impl Memo {
     pub(super) fn configured() -> Option<Box<Self>> {
-        std::env::var_os("LARP_RT_PREBUILD_MEMO")
-            .is_some_and(|v| v == "1")
+        // `LARP_RT_PREBUILD_MEMO=0` or `VODKA_AUD_07_5=0` asks the driver every time.
+        ["LARP_RT_PREBUILD_MEMO", "VODKA_AUD_07_5"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|v| v != "0"))
             .then(|| Box::new(Self::new()))
     }
 
@@ -207,7 +229,7 @@ impl Memo {
                 .iter()
                 .zip(["title BLAS", "title TLAS", "job BLAS", "job TLAS"])
         {
-            let hits = stats.hits.0.load(Relaxed);
+            let hits = stats.hits.load(Relaxed);
             let misses = stats.misses.0.load(Relaxed);
             let bypasses = stats.bypasses.0.load(Relaxed);
             if hits + misses + bypasses > 0 {
@@ -250,8 +272,8 @@ impl Counter {
 
 #[derive(Default)]
 struct Stats {
-    #[cfg(feature = "diagnostics")]
-    hits: Counter,
+    /// Counted always: it picks the hits checked against the driver.
+    hits: AtomicU64,
     misses: Counter,
     bypasses: Counter,
     key_bytes: Counter,
@@ -262,14 +284,7 @@ struct Stats {
 
 impl Stats {
     fn validate_hit(&self) -> bool {
-        #[cfg(feature = "diagnostics")]
-        {
-            self.hits.0.fetch_add(1, Relaxed) % 1024 == 1023
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        {
-            false
-        }
+        self.hits.fetch_add(1, Relaxed) % 1024 == 1023
     }
 }
 
@@ -589,7 +604,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "diagnostics")]
     #[test]
     fn sampled_hit_returns_direct_value_and_disables_on_mismatch() {
         let memo = Memo::new();

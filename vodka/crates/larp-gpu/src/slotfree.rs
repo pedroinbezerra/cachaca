@@ -127,6 +127,11 @@ impl Queue {
         let mut ready = Vec::new();
         let mut waited_frames = 0;
         while self.stamped > 0 && self.entries[0].stamp <= finished {
+            if ready.capacity() == 0 {
+                // One allocation for a whole frame's frees: no more than
+                // the stamped prefix can leave.
+                ready.reserve_exact(self.stamped);
+            }
             let w = self.entries.pop_front().unwrap();
             waited_frames += frame.saturating_sub(w.frame);
             ready.push(w.slot);
@@ -236,13 +241,13 @@ fn clear_record(slot: u64, holds: Option<&Holds>) {
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
     clear_record(slot, track_holds().then(|| &*WAITING));
-    FRAME[DEFERRED].fetch_add(1, Relaxed);
+    diagnostico::soma(&FRAME[DEFERRED], 1);
     let push = PUSH.load(Relaxed);
     let ((ready, waited_frames), over_limit) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         q.push(slot, frame);
-        MOST.fetch_max(q.entries.len() as u64, Relaxed);
+        diagnostico::maior(&MOST, q.entries.len() as u64);
         let out = if push != 0 {
             q.take_ready(frame, crate::host::finished())
         } else {
@@ -252,7 +257,7 @@ pub fn defer(slot: u64) {
         (out, q.entries.len() > LIMIT)
     };
     if over_limit {
-        FRAME[OVER_LIMIT].fetch_add(1, Relaxed);
+        diagnostico::soma(&FRAME[OVER_LIMIT], 1);
         if !LIMIT_SAID.swap(true, Relaxed) {
             tracing::warn!("freed view slots: more than {LIMIT} waiting for safe reuse");
         }
@@ -292,12 +297,12 @@ pub(crate) fn send() {
 
 fn finish_send(push: usize, ready: Vec<u64>, waited_frames: u64) {
     if waited_frames > 0 {
-        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
+        diagnostico::soma(&FRAME[WAITED_FRAMES], waited_frames);
     }
     if ready.is_empty() {
         return;
     }
-    FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
+    diagnostico::soma(&FRAME[PUSHED], ready.len() as u64);
     if track_holds() {
         WAITING.release(&ready);
     }
@@ -324,7 +329,7 @@ fn finish_send(push: usize, ready: Vec<u64>, waited_frames: u64) {
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
     if PUSH.load(Relaxed) != 0 && waits(handle) {
-        FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
+        diagnostico::soma(&FRAME[NULLED_WAITING + usize::from(buffer)], 1);
         if !buffer {
             let what = what();
             if NULLED_SAID.fetch_add(1, Relaxed) < SAID {

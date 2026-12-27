@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 ash = "0.38"
+diagnostico = { path = "../diagnostico" }
 larp-vk = { path = "../larp-vk" }
 miniz_oxide = "0.8"
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }

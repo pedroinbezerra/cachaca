@@ -24,6 +24,20 @@ use crate::host::host;
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
 
+/// The one copy of a state's description: tens of thousands of pipelines
+/// share under two thousand, of some kilobytes each.
+fn one_copy(text: String) -> std::sync::Arc<str> {
+    static TEXTS: std::sync::Mutex<Option<std::collections::HashSet<std::sync::Arc<str>>>> = std::sync::Mutex::new(None);
+    let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    let texts = texts.get_or_insert_with(Default::default);
+    if let Some(kept) = texts.get(text.as_str()) {
+        return kept.clone();
+    }
+    let kept: std::sync::Arc<str> = text.into();
+    texts.insert(kept.clone());
+    kept
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -40,7 +54,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    described: OnceLock<Box<str>>,
+    described: OnceLock<std::sync::Arc<str>>,
 }
 
 impl Default for GraphicsState {
@@ -284,12 +298,13 @@ impl GraphicsState {
     /// its blob on disk and of the key a title pipeline has across runs.
     /// Cached across calls for the current state.
     pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description().into_boxed_str())
+        self.described.get_or_init(|| one_copy(self.format_description()))
     }
 
     fn format_description(&self) -> String {
         use std::fmt::Write as _;
-        let mut out = String::with_capacity(512);
+        // Past the length of most descriptions.
+        let mut out = String::with_capacity(4096);
         let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
         let _ = write!(
             out,
@@ -569,6 +584,8 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// A lean stage's translation once found ([`Shader::unpromoted_kept`]).
+    lean_translated: std::sync::OnceLock<&'static Translated>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -822,12 +839,17 @@ pub(crate) fn promoted_slots(
 }
 
 impl Stage {
-    pub(crate) fn promoted_slots(&self) -> Option<&[u8]> {
-        self.plan.promoted_slots.get()?.as_deref()
-    }
 
     pub(crate) fn translated(&self) -> &Translated {
         if self.lean {
+            if let Some(&t) = self.lean_translated.get() {
+                return t;
+            }
+            if !self.shader.container.is_empty()
+                && let Some(t) = self.shader.unpromoted_kept(self.quad)
+            {
+                return self.lean_translated.get_or_init(|| t);
+            }
             self.shader.unpromoted_translated(self.quad)
         } else if self.quad {
             self.shader.quad_translated()
@@ -1329,6 +1351,7 @@ impl HostPipeline {
             let stage_fallback =
                 fallback && !quad && !stage_lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
+                lean_translated: Default::default(),
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
@@ -2094,7 +2117,8 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            state: {
+            // Read by the diagnostics' query notes only.
+            state: if cfg!(feature = "diagnostics") {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
                     format!(
@@ -2121,6 +2145,8 @@ impl HostPipeline {
                     b.BlendOp.0,
                     b.RenderTargetWriteMask
                 )
+            } else {
+                String::new()
             },
         })
     }
@@ -2610,6 +2636,7 @@ mod tests {
         let plan = translated.plan();
         assert!(shader.translated.set(Some(translated)).is_ok());
         Stage {
+            lean_translated: Default::default(),
             shader,
             user_data: Some((0, 8)),
             root_cbvs: vec![(1, 1)],

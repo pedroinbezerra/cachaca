@@ -648,15 +648,17 @@ fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
 /// `tex_lock` returned true for `lock`: a lock that may write (any mode
 /// but read) over the heap ends what is final there before the title has
 /// its pointer, and is noted open.
-pub fn locked(lock: Lock) {
+/// The address to give the title in place of the lock's, if any: a buffer
+/// object it writes straight into card memory (`crate::naplaca`).
+pub fn locked(lock: Lock) -> Option<usize> {
     if lock.ptr == 0 || lock.size == 0 {
-        return;
+        return None;
     }
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
         crate::copyback::readbacks::locked(&rb, lock.mode == 1);
-        return;
+        return None;
     }
     // A buffer object of `crate::bufobj`: a read lock takes it out of the
     // class (the CPU reads GPU output there); a write lock is noted open on
@@ -666,8 +668,13 @@ pub fn locked(lock: Lock) {
             object.leave(crate::bufobj::Leave::ReadLock);
         } else {
             crate::bufobj::lock_opened(&object);
+            // (Its close has to find it by the resource: the pointer is not
+            // in it any more.)
+            if lock.resource.is_some_and(|r| r.memory == object.start) {
+                return crate::naplaca::abre(&object, lock.ptr);
+            }
         }
-        return;
+        return None;
     }
     // A read lock on a buffer the GPU owns: the title reads GPU output
     // there, which title memory does not hold (must be 0).
@@ -685,11 +692,11 @@ pub fn locked(lock: Lock) {
                 );
             }
         }
-        return;
+        return None;
     }
-    let Some(end) = lock.ptr.checked_add(lock.size) else { return };
+    let Some(end) = lock.ptr.checked_add(lock.size) else { return None };
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
-        return;
+        return None;
     }
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
     #[cfg(feature = "diagnostics")]
@@ -711,6 +718,7 @@ pub fn locked(lock: Lock) {
     let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
     entry.end = entry.end.max(end);
     entry.openers += 1;
+    None
 }
 
 /// The buffer object of `crate::bufobj`'s class that `lock` is on: the
@@ -744,36 +752,42 @@ enum NotFinal {
 #[cfg(feature = "diagnostics")]
 const NOT_FINALS: usize = 5;
 
-/// `tex_unlock(lock)` is about to run: the end of a write window. The
+/// `tex_unlock(lock)` is about to run: the end of a write window. Some: the
+/// address the lock had before [`locked`] gave another. The
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
-pub fn unlocking(lock: Lock) {
+pub fn unlocking(lock: Lock) -> Option<usize> {
     if lock.ptr == 0 || lock.size == 0 {
-        return;
+        return None;
     }
+    // Written straight into card memory: the title's own address again, and
+    // the bytes in title memory if it is to be read from here on.
+    let found = lock.resource.and_then(|r| crate::bufobj::at(r.memory));
+    let ram = found.as_ref().and_then(|o| crate::naplaca::fecha(o, lock.ptr));
     // A readback object: a CPU write found at the close goes up whole.
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
         crate::copyback::readbacks::closing(&rb);
-        return;
+        return ram;
     }
     // Read locks never open an entry in `OPEN` (`locked` returns early for
     // `mode == 1`), so unlocking one must not decrement or remove an active
     // write lock at the same pointer (larp #5466).
     if lock.mode == 1 {
-        return;
+        return ram;
     }
     // A buffer object of `crate::bufobj`: the whole object goes up from
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
-    if let Some(object) = lock_object(&lock) {
+    // (`lock_object`, with the object at the memory already found above.)
+    if let Some(object) = found.or_else(|| crate::bufobj::holding(lock.ptr)).filter(|o| o.in_class()) {
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
         crate::bufobj::closed(&object, how);
-        return;
+        return ram;
     }
-    let Some(resource) = lock.resource else { return };
+    let Some(resource) = lock.resource else { return ram };
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
-        return;
+        return ram;
     }
     let seen = {
         let mut open = open();
@@ -805,7 +819,7 @@ pub fn unlocking(lock: Lock) {
         counts::add(if now.is_some() { counts::TAKEN_UNLOCKS } else { counts::TAKEN_UNLOCKS_LOST }, 1);
         #[cfg(not(feature = "diagnostics"))]
         let _ = now;
-        return;
+        return ram;
     }
     let (start, end) = (
         lock.ptr.max(resource.memory),
@@ -838,6 +852,7 @@ pub fn unlocking(lock: Lock) {
             }
         }
     }
+    ram
 }
 
 /// `gbuf_create_resource` returned true for `resource`, having allocated

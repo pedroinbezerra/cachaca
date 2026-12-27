@@ -331,6 +331,10 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
+    // Members are read only to place copies that share memory.
+    if crate::cardmem::share_pool_settled_off() {
+        return;
+    }
     let Some((placement, range)) = crate::regions::pool_at(address) else { return };
     let mut g = state();
     if end > range.1 || crate::regions::pool_at(address) != Some((placement, range)) {
@@ -342,6 +346,9 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
 
 /// Resource::drop calls us before descriptor::forget invalidates the views.
 pub(crate) fn gone(object: usize, address: usize) {
+    if crate::cardmem::share_pool_settled_off() {
+        return;
+    }
     let id = state().as_mut().and_then(|s| s.remove_member(object, address));
     let Some(id) = id.filter(|_| let_go()) else { return };
     // Never take the view table lock under STATE.
@@ -358,7 +365,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let found = place(address, desc);
     if found.is_some() {
-        COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
+        diagnostico::soma(&COUNT[PLACED_TEXTURES], 1);
     }
     found
 }
@@ -368,14 +375,14 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 pub(crate) fn buffer_where(address: usize, size: u64) -> Option<Where> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
-        COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
+        diagnostico::soma(&COUNT[PLACED_BUFFERS], 1);
     }
     found
 }
 
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
-    COUNT[REFUSED].fetch_add(1, Relaxed);
+    diagnostico::soma(&COUNT[REFUSED], 1);
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.
@@ -437,7 +444,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             return None;
         }
         if !same(&member.desc, desc) {
-            COUNT[UNLIKE].fetch_add(1, Relaxed);
+            diagnostico::soma(&COUNT[UNLIKE], 1);
             return None;
         }
         if s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
@@ -468,11 +475,11 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         match result {
             Ok(layout) => s.publish(layout),
             Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
+                diagnostico::soma(&COUNT[BUSY], 1);
                 return None;
             }
             Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                diagnostico::soma(&COUNT[NO_HEAP], 1);
                 s.refused.push((range.0, range.1, placement));
                 return None;
             }
@@ -481,11 +488,11 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     };
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
-        COUNT[LATE].fetch_add(1, Relaxed);
+        diagnostico::soma(&COUNT[LATE], 1);
         return None;
     };
     if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
+        diagnostico::soma(&COUNT[UNLIKE], 1);
         return None;
     }
     let member = s.members.get_mut(&address)?;
@@ -565,7 +572,7 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
     if count == 0 || count as usize > tiles.len() || !hold(resource, heap) {
-        COUNT[MORE_TILES].fetch_add(1, Relaxed);
+        diagnostico::soma(&COUNT[MORE_TILES], 1);
         return false;
     }
     let (starts, counts) = ranges(&tiles[..count as usize]);
@@ -1117,7 +1124,7 @@ fn try_layout(
         heaps.push(heap);
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
-    COUNT[LAID_OUT].fetch_add(1, Relaxed);
+    diagnostico::soma(&COUNT[LAID_OUT], 1);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);

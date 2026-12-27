@@ -263,6 +263,16 @@ pub(crate) fn host_list(this: This) -> Option<Borrowed> {
     locked_recording(this).host.clone().map(Borrowed)
 }
 
+/// The host parts of `this` in recording order, lent to `look` under the
+/// list's lock (no handle cloned) until it says to stop (`true`).
+pub(crate) fn weigh_hosts(this: This, mut look: impl FnMut(&crate::host::HostList) -> bool) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let list = locked_recording(this);
+    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).any(|host| look(host))
+}
+
 /// Take a snapshot of all parts in recording order under the detach lock.
 pub(crate) fn host_lists_of(this: This) -> smallvec::SmallVec<[Borrowed; 2]> {
     if this.is_null() {
@@ -721,7 +731,7 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<crate::host::FastSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: std::sync::RwLock<Option<crate::host::FastSet<u64>>> = std::sync::RwLock::new(None);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -729,7 +739,14 @@ fn waited_at(wait: &ValueWait) {
     if address == 0 {
         return;
     }
-    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    // The set stops growing early: most waits name words already in it.
+    if (address as u64 & !7..address as u64 + bytes as u64)
+        .step_by(8)
+        .all(|word| WAITED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&word)))
+    {
+        return;
+    }
+    let mut waited = WAITED.write().unwrap_or_else(|e| e.into_inner());
     let words = waited.get_or_insert_with(Default::default);
     for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
         words.insert(word);
@@ -739,7 +756,7 @@ fn waited_at(wait: &ValueWait) {
 /// Whether a value wait has named any of the `bytes` at `address`
 /// ([`WAITED`]).
 fn waited(address: u64, bytes: usize) -> bool {
-    let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    let waited = WAITED.read().unwrap_or_else(|e| e.into_inner());
     let Some(words) = waited.as_ref() else {
         return false;
     };
@@ -961,8 +978,12 @@ fn take_recording(this: This) -> Option<TakenRecording> {
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
+    // The lists taken, with the places of their host lists in `taken` (the
+    // thread's map, kept from one submission to the next).
+    thread_local! {
+        static SEEN: std::cell::Cell<crate::host::FastMap<This, std::ops::Range<usize>>> = Default::default();
+    }
+    let mut seen = SEEN.take();
     let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
@@ -992,6 +1013,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         order.extend(places.clone());
         seen.insert(this, places);
     }
+    seen.clear();
+    SEEN.set(seen);
     (taken, order)
 }
 
@@ -1646,7 +1669,7 @@ extern "system" fn copy_texture_region(
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let made = read_back(list, dst, x, y, z, src, source_box);
-        if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
+        if (n <= 16 || n.is_multiple_of(4096) || made.is_err()) && tracing::enabled!(tracing::Level::DEBUG) {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
                 return;
@@ -2159,7 +2182,7 @@ extern "system" fn clear_dsv(
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
-        crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        diagnostico::soma(&crate::resource::DEPTH_UNORDERED[2], 1);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     list.note_gpu_work();
@@ -2350,9 +2373,10 @@ extern "system" fn resolve_queries(
             return;
         }
         if let Some(list) = recording_host(this) {
-            list.queries().hold(answers);
+            list.queries().hold(answers.clone());
         }
-        for (i, &from) in at.iter().enumerate() {
+        for (i, query) in at.enumerate() {
+            let from = answers.answer(query);
             // SAFETY: inside the buffer, checked above.
             let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
             defer_write(this, to as u64, Written::Answer(from), 8);
@@ -2810,7 +2834,7 @@ fn count_draws(n: u64) {
     if n == 0 {
         return;
     }
-    my_list_counter_shard().draws.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::soma(&my_list_counter_shard().draws, n);
     if crate::cardzones::times() {
         for _ in 0..n {
             crate::framewaits::happened(crate::framewaits::Then::Draw);
@@ -2828,7 +2852,7 @@ fn count_dispatches(n: u64) {
     if n == 0 {
         return;
     }
-    my_list_counter_shard().dispatches.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::soma(&my_list_counter_shard().dispatches, n);
 }
 
 #[inline]
@@ -2913,7 +2937,7 @@ fn indirect_dropped(
     if !matches!(args, [[_, ..]]) {
         crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
-    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::soma(&INDIRECT, 1);
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
@@ -3087,7 +3111,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Opt
         mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+    if tracing::enabled!(tracing::Level::DEBUG) && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
         tracing::debug!(
             address = format_args!("{address:#x}"),
             comparison,

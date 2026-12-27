@@ -73,7 +73,7 @@ const SAID_PER_SIZE: u32 = 6;
 const SAID_IN_ALL: u32 = 96;
 
 fn add(i: usize, n: u64) {
-    COUNTS[i].fetch_add(n, Relaxed);
+    diagnostico::soma(&COUNTS[i], n);
 }
 
 /// The ranges of constants a list reads in the heap view since its reset,

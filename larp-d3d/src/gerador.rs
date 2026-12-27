@@ -282,7 +282,7 @@ fn trabalha(d: &Dentro, mut entre: Entre) -> Entre {
             if !ok {
                 d.refaz.store(true, Relaxed);
             }
-            if contado.elapsed().as_secs() >= 30 {
+            if diagnostico::ligado() && contado.elapsed().as_secs() >= 30 {
                 eprintln!("larp-d3d: gerador: {feitos} quadros do meio, {pulados} sem, ritmo do jogo {:.1} ms", ritmo.as_secs_f64() * 1e3);
                 (feitos, pulados, contado) = (0, 0, Instant::now());
             }

@@ -7,7 +7,7 @@
 //! vazio guardado por tipo e classe) pesar pouco.
 use ash::vk;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}};
+use std::sync::{Condvar, Mutex, MutexGuard, atomic::{AtomicBool, Ordering::Relaxed}};
 
 /// Os pedaços livres e usados de um bloco, sem falar com a placa.
 #[derive(Debug, Default)]
@@ -136,6 +136,8 @@ struct Dentro {
     /// Os pedidos com memória só deles.
     grandes: BTreeMap<u64, (u32, Classe, u64)>,
     uso: Uso,
+    /// Da conta em `uso.reservado`, o que está sendo devolvido.
+    soltando: u64,
 }
 
 pub struct Memoria {
@@ -145,7 +147,13 @@ pub struct Memoria {
     teto: u64,
     /// Mais de 8 GB na placa.
     folga: bool,
+    /// `sobe_direto`, perguntado uma vez.
+    direto: bool,
     dentro: Mutex<Dentro>,
+    /// Quem faz um bloco novo (antes de `dentro`, nunca depois).
+    crescendo: Mutex<()>,
+    soltou: Condvar,
+    serie: Option<Mutex<()>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -159,10 +167,21 @@ pub enum Falta {
 /// só dele, do tamanho exato.
 const BLOCO: u64 = 32 << 20;
 
+/// Memória da placa a respeitar, quando menor que a dela (0: a dela): uma placa grande se porta como uma pequena.
+pub static LIMITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn tem_folga(placa: u64, limite: u64) -> bool {
+    (if limite == 0 { placa } else { placa.min(limite) }) > 9 << 30
+}
+
 impl Memoria {
     pub fn nova(dev: ash::Device, tipos: vk::PhysicalDeviceMemoryProperties, teto: u64) -> Self {
-        let folga = tipos.memory_heaps[..tipos.memory_heap_count as usize].iter().any(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) && h.size > 9 << 30);
-        Memoria { dev, tipos, teto, folga, dentro: Mutex::default() }
+        let limite = LIMITE.load(std::sync::atomic::Ordering::Relaxed);
+        let folga = tipos.memory_heaps[..tipos.memory_heap_count as usize].iter().any(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) && tem_folga(h.size, limite));
+        let serie = std::env::var("VODKA_AUD_MEMORIA").is_ok_and(|v| v == "0").then(Mutex::default);
+        let mut m = Memoria { dev, tipos, teto, folga, direto: false, dentro: Mutex::default(), crescendo: Mutex::default(), soltou: Condvar::new(), serie };
+        m.direto = m.sobe_direto();
+        m
     }
     fn na_placa(&self, tipo: u32) -> bool {
         self.tipos.memory_types[tipo as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
@@ -184,10 +203,17 @@ impl Memoria {
         d.blocos.iter().map(|(&(t, c), v)| (t, c, v.len(), v.iter().map(|b| b.tamanho).sum(), v.iter().map(|b| b.pedacos.usados.values().sum::<u64>()).sum())).collect()
     }
 
+    /// Pede à placa sem segurar a trava (`d` é solta): a conta fica
+    /// reservada antes, e o teto vale para todos os pedidos ao mesmo tempo.
     /// # Safety
     /// O dispositivo está vivo, e `tipo` é um tipo de memória dele.
-    unsafe fn da_placa(&self, d: &mut Dentro, tipo: u32, n: u64, prioridade: f32) -> Result<(vk::DeviceMemory, usize), Falta> {
+    unsafe fn da_placa<'a>(&'a self, mut d: MutexGuard<'a, Dentro>, tipo: u32, n: u64, prioridade: f32) -> Result<(vk::DeviceMemory, usize), Falta> {
         let conta = if self.na_placa(tipo) { n } else { 0 };
+        // O que outra thread está devolvendo ainda conta: se é só o que falta,
+        // esperar por ela.
+        while d.uso.reservado + conta > self.teto && d.soltando != 0 && d.uso.reservado - d.soltando + conta <= self.teto {
+            d = self.soltou.wait(d).unwrap();
+        }
         if d.uso.reservado + conta > self.teto {
             return Err(Falta::Teto);
         }
@@ -195,6 +221,30 @@ impl Memoria {
         if n > self.tipos.memory_heaps[self.tipos.memory_types[tipo as usize].heap_index as usize].size {
             return Err(Falta::Placa(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
         }
+        d.uso.reservado += conta;
+        drop(d);
+        // SAFETY: a de quem chama.
+        let mut feito = unsafe { self.aloca(tipo, n, prioridade) };
+        if feito.is_err() {
+            // A placa recusou com devoluções a caminho: de novo, depois delas.
+            let mut d = self.dentro.lock().unwrap();
+            if d.soltando != 0 {
+                while d.soltando != 0 {
+                    d = self.soltou.wait(d).unwrap();
+                }
+                drop(d);
+                // SAFETY: a de quem chama.
+                feito = unsafe { self.aloca(tipo, n, prioridade) };
+            }
+        }
+        if feito.is_err() {
+            self.dentro.lock().unwrap().uso.reservado -= conta;
+        }
+        feito
+    }
+    /// # Safety
+    /// Como `da_placa`.
+    unsafe fn aloca(&self, tipo: u32, n: u64, prioridade: f32) -> Result<(vk::DeviceMemory, usize), Falta> {
         let mut f = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut p = vk::MemoryPriorityAllocateInfoEXT::default().priority(prioridade);
         let i = vk::MemoryAllocateInfo::default().allocation_size(n).memory_type_index(tipo).push_next(&mut f).push_next(&mut p);
@@ -210,14 +260,30 @@ impl Memoria {
             } else {
                 0
             };
-            d.uso.reservado += conta;
             Ok((m, dados))
         }
     }
-    unsafe fn devolve(&self, d: &mut Dentro, tipo: u32, m: vk::DeviceMemory, n: u64) {
-        // SAFETY: nada mais usa a memória; liberar também desfaz o mapeamento.
+    /// Anota, com a trava presa, que `n` bytes vão voltar (`devolve`).
+    fn a_devolver(&self, d: &mut Dentro, tipo: u32, n: u64) {
+        d.soltando += if self.na_placa(tipo) { n } else { 0 };
+    }
+    /// Sem a trava; a conta só baixa depois de a placa receber.
+    /// # Safety
+    /// Nada mais usa a memória, fora da tabela e anotada em `a_devolver`.
+    unsafe fn devolve(&self, tipo: u32, m: vk::DeviceMemory, n: u64) {
+        // SAFETY: a de quem chama; liberar também desfaz o mapeamento.
         unsafe { self.dev.free_memory(m, None) };
-        d.uso.reservado -= if self.na_placa(tipo) { n } else { 0 };
+        let conta = if self.na_placa(tipo) { n } else { 0 };
+        let mut d = self.dentro.lock().unwrap();
+        d.uso.reservado -= conta;
+        d.soltando -= conta;
+        drop(d);
+        self.soltou.notify_all();
+    }
+    /// `VODKA_AUD_MEMORIA=0`: um pedido ou devolução de cada vez, com a placa
+    /// no meio, como antes.
+    fn em_serie(&self) -> Option<MutexGuard<'_, ()>> {
+        self.serie.as_ref().map(|s| s.lock().unwrap())
     }
 
     /// Os tipos que servem, do melhor ao pior. O último recurso de `Placa` é a
@@ -232,7 +298,7 @@ impl Memoria {
             Lugar::Placa => [acha(l, h).or(acha(l, n)), acha(n, l | h), acha(n, l)],
             // Um dado que a CPU escreve e os shaders leem do PC os deixa parados,
             // esperando o barramento a cada leitura. Custa uns 350 MB: só com folga.
-            Lugar::Subida if self.folga && sobe_na_placa() && self.sobe_direto() => [acha(h | l, c), acha(h, l | c), acha(h, l)],
+            Lugar::Subida if self.folga && sobe_na_placa() && self.direto => [acha(h | l, c), acha(h, l | c), acha(h, l)],
             Lugar::Subida => [acha(h, l | c), acha(h, l), acha(h, n)],
             Lugar::Leitura => [acha(h | c, l), acha(h | c, n), acha(h, n)],
             Lugar::SubidaPlaca => [acha(h | l, n), acha(h, l | c), acha(h, l)],
@@ -282,43 +348,67 @@ impl Memoria {
     /// # Safety
     /// O dispositivo está vivo, e `tipo` é um tipo de memória dele.
     pub unsafe fn pega(&self, tipo: u32, classe: Classe, tamanho: u64, alinha: u64, prioridade: f32) -> Result<Pedaco, Falta> {
-        let mut d = self.dentro.lock().unwrap();
+        if tamanho > BLOCO / 2 {
+            // SAFETY: a de quem chama.
+            return unsafe { self.pega_sozinho(tipo, classe, tamanho, prioridade) };
+        }
+        let _serie = self.em_serie();
         let chave = (tipo, classe);
         let na_placa = self.na_placa(tipo);
         let conta = if na_placa { tamanho } else { 0 };
-        // SAFETY: a de quem chama.
-        unsafe {
-            if tamanho > BLOCO / 2 {
-                let (memoria, dados) = self.da_placa(&mut d, tipo, tamanho, prioridade)?;
-                d.uso.usado += conta;
-                d.uso.sozinhos += 1;
-                d.grandes.insert(vk::Handle::as_raw(memoria), (tipo, classe, tamanho));
-                return Ok(Pedaco { memoria, inicio: 0, tamanho, dados, novo: !na_placa, chave, sozinho: true });
-            }
-            let feito = |b: &mut Bloco| {
-                let i = b.pedacos.pega(tamanho, alinha)?;
-                let dados = if b.dados == 0 { 0 } else { b.dados + i as usize };
-                let novo = !na_placa && i >= b.alto;
-                b.alto = b.alto.max(i + tamanho);
-                Some(Pedaco { memoria: b.memoria, inicio: i, tamanho, dados, novo, chave, sozinho: false })
-            };
-            // Os mais antigos primeiro: os novos esvaziam e voltam para a placa.
-            let mut p = d.blocos.entry(chave).or_default().iter_mut().find_map(feito);
-            if p.is_none() {
-                let (memoria, dados) = self.da_placa(&mut d, tipo, BLOCO, prioridade)?;
-                let mut b = Bloco { memoria, dados, tamanho: BLOCO, pedacos: Pedacos::novo(BLOCO), alto: 0 };
-                p = feito(&mut b);
-                d.blocos.get_mut(&chave).unwrap().push(b);
-                d.uso.blocos += 1;
-            }
+        let feito = |b: &mut Bloco| {
+            let i = b.pedacos.pega(tamanho, alinha)?;
+            let dados = if b.dados == 0 { 0 } else { b.dados + i as usize };
+            let novo = !na_placa && i >= b.alto;
+            b.alto = b.alto.max(i + tamanho);
+            Some(Pedaco { memoria: b.memoria, inicio: i, tamanho, dados, novo, chave, sozinho: false })
+        };
+        // Os mais antigos primeiro: os novos esvaziam e voltam para a placa.
+        let cabe = |d: &mut Dentro| {
+            let p = d.blocos.entry(chave).or_default().iter_mut().find_map(feito)?;
             d.uso.usado += conta;
-            Ok(p.expect("um bloco novo serve"))
+            Some(p)
+        };
+        if let Some(p) = cabe(&mut self.dentro.lock().unwrap()) {
+            return Ok(p);
         }
+        // Um bloco novo por vez: quem chega junto usa o que o primeiro fez.
+        let _um = self.crescendo.lock().unwrap();
+        let mut d = self.dentro.lock().unwrap();
+        if let Some(p) = cabe(&mut d) {
+            return Ok(p);
+        }
+        // SAFETY: a de quem chama.
+        let (memoria, dados) = unsafe { self.da_placa(d, tipo, BLOCO, prioridade)? };
+        let mut b = Bloco { memoria, dados, tamanho: BLOCO, pedacos: Pedacos::novo(BLOCO), alto: 0 };
+        let p = feito(&mut b).expect("um bloco novo serve");
+        let mut d = self.dentro.lock().unwrap();
+        d.blocos.entry(chave).or_default().push(b);
+        d.uso.blocos += 1;
+        d.uso.usado += conta;
+        Ok(p)
+    }
+
+    /// Memória só deste pedido, de qualquer tamanho: volta para a placa assim que ele a solta, e o mapeamento dela é
+    /// inteiro de quem pediu.
+    /// # Safety
+    /// O dispositivo está vivo, e `tipo` é um tipo de memória dele.
+    pub unsafe fn pega_sozinho(&self, tipo: u32, classe: Classe, tamanho: u64, prioridade: f32) -> Result<Pedaco, Falta> {
+        let _serie = self.em_serie();
+        let na_placa = self.na_placa(tipo);
+        // SAFETY: a de quem chama.
+        let (memoria, dados) = unsafe { self.da_placa(self.dentro.lock().unwrap(), tipo, tamanho, prioridade)? };
+        let mut d = self.dentro.lock().unwrap();
+        d.uso.usado += if na_placa { tamanho } else { 0 };
+        d.uso.sozinhos += 1;
+        d.grandes.insert(vk::Handle::as_raw(memoria), (tipo, classe, tamanho));
+        Ok(Pedaco { memoria, inicio: 0, tamanho, dados, novo: !na_placa, chave: (tipo, classe), sozinho: true })
     }
 
     /// # Safety
     /// A placa não usa mais o pedaço, e o recurso nele já foi destruído.
     pub unsafe fn solta(&self, p: Pedaco) {
+        let _serie = self.em_serie();
         let mut d = self.dentro.lock().unwrap();
         let tipo = p.chave.0;
         d.uso.usado -= if self.na_placa(tipo) { p.tamanho } else { 0 };
@@ -327,15 +417,19 @@ impl Memoria {
             if p.sozinho {
                 d.uso.sozinhos -= 1;
                 d.grandes.remove(&vk::Handle::as_raw(p.memoria));
-                return self.devolve(&mut d, tipo, p.memoria, p.tamanho);
+                self.a_devolver(&mut d, tipo, p.tamanho);
+                drop(d);
+                return self.devolve(tipo, p.memoria, p.tamanho);
             }
             let v = d.blocos.get_mut(&p.chave).expect("os blocos do pedaço");
             let i = v.iter().position(|b| b.memoria == p.memoria).expect("o bloco do pedaço");
             v[i].pedacos.solta(p.inicio);
-            if v[i].pedacos.vazio() && v.iter().filter(|b| b.pedacos.vazio()).count() > 1 {
+            if v[i].pedacos.vazio() && v.iter().filter(|b| b.pedacos.vazio()).nth(1).is_some() {
                 let b = v.remove(i);
                 d.uso.blocos -= 1;
-                self.devolve(&mut d, tipo, b.memoria, b.tamanho);
+                self.a_devolver(&mut d, tipo, b.tamanho);
+                drop(d);
+                self.devolve(tipo, b.memoria, b.tamanho);
             }
         }
     }
@@ -344,15 +438,20 @@ impl Memoria {
     /// # Safety
     /// O dispositivo está vivo.
     pub unsafe fn enxuga(&self) {
+        let _serie = self.em_serie();
         let mut d = self.dentro.lock().unwrap();
         let mut fora = Vec::new();
         for (&(tipo, _), v) in &mut d.blocos {
             fora.extend(v.extract_if(.., |b| b.pedacos.vazio()).map(|b| (tipo, b.memoria, b.tamanho)));
         }
-        for (tipo, m, n) in fora {
+        for &(tipo, _, n) in &fora {
             d.uso.blocos -= 1;
-            // SAFETY: o bloco está vazio.
-            unsafe { self.devolve(&mut d, tipo, m, n) };
+            self.a_devolver(&mut d, tipo, n);
+        }
+        drop(d);
+        for (tipo, m, n) in fora {
+            // SAFETY: o bloco está vazio, e fora da tabela.
+            unsafe { self.devolve(tipo, m, n) };
         }
     }
 }
@@ -389,8 +488,15 @@ mod tests {
         assert!(vivos.len() > 50 && vivos.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
         let livre: u64 = p.livres.values().sum();
         assert_eq!(livre + vivos.iter().map(|v| v.1).sum::<u64>(), total);
-        vivos.into_iter().for_each(|(i, _)| drop(p.solta(i)));
+        vivos.into_iter().for_each(|(i, _)| { p.solta(i); });
         assert!(p.vazio() && p.livres == BTreeMap::from([(0, total)]) && p.por_tamanho.len() == 1);
+    }
+
+    #[test]
+    fn o_limite_faz_a_placa_grande_ficar_sem_folga() {
+        let g = 1 << 30;
+        assert!(tem_folga(16 * g, 0) && tem_folga(16 * g, 12 * g));
+        assert!(!tem_folga(16 * g, 8 * g) && !tem_folga(8 * g, 0) && !tem_folga(8 * g, 12 * g));
     }
 
     /// Na placa de verdade, com o teto de uma de 8 GB em escala menor.

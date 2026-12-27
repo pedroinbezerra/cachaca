@@ -265,6 +265,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: the first thing the program does, before any other thread.
+    unsafe { diagnostico::inicia(cfg!(any(feature = "diagnostics", feature = "replay", feature = "tracy"))) };
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();

@@ -11,7 +11,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::{
-    Mode, com_prioridade, config_path, config_value, expand_home, game_title, sem_limite, medidor_disponivel, prepared_command, rebar_on,
+    Abertura, Mode, REABERTURAS, com_prioridade, config_path, config_value, expand_home, game_title, sem_limite, medidor_disponivel, prepared_command, rebar_on,
     resolve_game, set_config_value, set_sem_limite,
 };
 
@@ -27,6 +27,8 @@ pub fn run(prepara: bool) -> Result<(), String> {
         medidor: config_value(&path, "medidor").is_some_and(|v| matches!(v.as_str(), "true" | "1" | "sim")),
         medidor_ok: medidor_disponivel(),
         gerador: config_value(&path, "gerador").is_some_and(|v| matches!(v.as_str(), "true" | "1" | "sim")),
+        simula_vram: config_value(&path, "simula_vram").unwrap_or_else(|| "0".into()),
+        desenvolvedor: config_value(&path, "desenvolvedor").is_some_and(|v| matches!(v.as_str(), "true" | "1" | "sim")),
         rebar_off: rebar_on() == Some(false),
         path,
         screen: Screen::Main,
@@ -34,16 +36,42 @@ pub fn run(prepara: bool) -> Result<(), String> {
         picking: None,
         status: String::new(),
         retomadas: 0,
+        reaberturas: 0,
+        recolher: std::env::var_os("VODKA_AUD_13_5").is_some_and(|v| v == "1"),
+        recolhe: false,
     };
     if app.game_check().is_err() {
         app.screen = Screen::Settings;
     } else if prepara {
         app.start(Kind::Prepare);
     }
+    let app = Arc::new(Mutex::new(app));
+    loop {
+        janela(&app)?;
+        // Com `VODKA_AUD_13_5=1`, a janela fecha quando o jogo abre (o contexto
+        // gráfico dela sai da memória) e volta quando ele fecha.
+        if !std::mem::take(&mut app.lock().unwrap().recolhe) {
+            return Ok(());
+        }
+        loop {
+            let mut app = app.lock().unwrap();
+            app.poll_task();
+            if app.task.is_none() {
+                break;
+            }
+            drop(app);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Uma janela, até ser fechada.
+fn janela(app: &Arc<Mutex<App>>) -> Result<(), String> {
+    let app = Arc::clone(app);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("lancador")
-            .with_inner_size([360.0, 312.0])
+            .with_inner_size([360.0, 362.0])
             .with_resizable(false),
         ..Default::default()
     };
@@ -53,7 +81,6 @@ pub fn run(prepara: bool) -> Result<(), String> {
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             // A tarefa anda mesmo com a janela encoberta, quando nada é redesenhado.
-            let app = Arc::new(Mutex::new(app));
             let (dela, ctx) = (Arc::downgrade(&app), cc.egui_ctx.clone());
             std::thread::spawn(move || {
                 while let Some(app) = dela.upgrade() {
@@ -64,6 +91,11 @@ pub fn run(prepara: bool) -> Result<(), String> {
                         if app.status != antes || app.task.is_none() {
                             ctx.request_repaint();
                         }
+                    }
+                    if app.recolhe {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx.request_repaint();
+                        break;
                     }
                     drop(app);
                     std::thread::sleep(Duration::from_millis(500));
@@ -94,6 +126,8 @@ struct Task {
     /// Última linha "PROGRESS n/total" da preparação.
     progress: Arc<Mutex<Option<(u64, u64)>>>,
     /// Some com a tarefa: é como o cuidado com a fila sabe que o jogo fechou.
+    /// Só enquanto o jogo está abrindo.
+    vigia: Option<crate::Vigia>,
     _aberto: Arc<()>,
 }
 
@@ -105,6 +139,9 @@ struct App {
     sem_limite: bool,
     medidor: bool,
     gerador: bool,
+    /// VRAM simulada, em GB ("0": desligada).
+    simula_vram: String,
+    desenvolvedor: bool,
     medidor_ok: bool,
     /// Resizable BAR desligado na placa de vídeo.
     rebar_off: bool,
@@ -115,6 +152,11 @@ struct App {
     status: String,
     /// Quantas vezes a preparação foi retomada sozinha.
     retomadas: u8,
+    reaberturas: u32,
+    /// `VODKA_AUD_13_5=1`: fechar a janela durante a partida.
+    recolher: bool,
+    /// O jogo abriu: a janela deve fechar agora.
+    recolhe: bool,
 }
 
 impl App {
@@ -158,6 +200,7 @@ impl App {
 
     fn start(&mut self, kind: Kind) {
         self.retomadas = 0;
+        self.reaberturas = 0;
         if matches!(kind, Kind::Play) && crate::falta_preparar(&self.path) {
             return self.start_com(Kind::Prepare, true);
         }
@@ -210,7 +253,8 @@ impl App {
         if let Kind::Play = kind {
             crate::cuida_da_fila(&self.path, &aberto);
         }
-        self.task = Some(Task { kind, child, depois_joga, progress, _aberto: aberto });
+        let vigia = crate::Vigia::nova(&self.path, &cmd);
+        self.task = Some(Task { kind, child, depois_joga, progress, vigia, _aberto: aberto });
     }
 
     fn poll_task(&mut self) {
@@ -243,6 +287,14 @@ impl App {
                 self.task = None;
             }
             Ok(None) => {
+                match task.vigia.as_mut().map(|v| v.olha()) {
+                    Some(Abertura::Pronto) => {
+                        task.vigia = None;
+                        self.recolhe = self.recolher && matches!(task.kind, Kind::Play);
+                    }
+                    Some(Abertura::Travou) => return self.reabre(),
+                    _ => {}
+                }
                 if let Kind::Prepare = task.kind
                     && let Some((a, b)) = *task.progress.lock().unwrap()
                 {
@@ -253,6 +305,29 @@ impl App {
                 self.status = format!("erro ao acompanhar o processo: {e}");
                 self.task = None;
             }
+        }
+    }
+
+    /// Encerra a abertura travada e abre de novo, até [`REABERTURAS`] vezes.
+    fn reabre(&mut self) {
+        let Some(mut task) = self.task.take() else { return };
+        let Some(vigia) = task.vigia.take() else { return };
+        if let Err(e) = vigia.encerra(&mut task.child) {
+            eprintln!("lancador: {e}");
+            self.status = e;
+            return;
+        }
+        if self.reaberturas == REABERTURAS {
+            self.status = format!("O jogo travou na abertura {} vezes seguidas; desisti.", REABERTURAS + 1);
+            eprintln!("lancador: {}", self.status);
+            return;
+        }
+        self.reaberturas += 1;
+        let aviso = format!("O jogo travou na abertura; abrindo de novo ({} de {REABERTURAS}).", self.reaberturas);
+        eprintln!("lancador: {aviso}");
+        self.start_com(Kind::Play, false);
+        if self.task.is_some() {
+            self.status = aviso;
         }
     }
 
@@ -301,6 +376,25 @@ impl App {
                 && let Err(e) = set_config_value(&self.path, "gerador", if self.gerador { "true" } else { "false" })
             {
                 self.gerador = !self.gerador;
+                self.status = e;
+            }
+            let hint = "Para ver como o jogo roda numa placa menor: liga todas as economias de memória, inclusive as que podem mostrar manchas pretas piscando, e limita a VRAM do jogo. O processador e a RAM continuam os deste PC. Para jogar normalmente, deixe em Não.";
+            ui.horizontal(|ui| {
+                ui.label("Simular placa menor:").on_hover_text(hint);
+                for (value, label) in [("0", "Não"), ("8", "8 GB"), ("6", "6 GB")] {
+                    if ui.radio(self.simula_vram == value, label).on_hover_text(hint).clicked() && self.simula_vram != value {
+                        match set_config_value(&self.path, "simula_vram", value) {
+                            Ok(()) => self.simula_vram = value.to_string(),
+                            Err(e) => self.status = e,
+                        }
+                    }
+                }
+            });
+            let hint = "Liga as medições, conferências e sondas usadas para investigar problemas. O jogo fica mais lento e o registro, maior. Para jogar, deixe desmarcada.";
+            if ui.checkbox(&mut self.desenvolvedor, "Habilitar modo de desenvolvedor").on_hover_text(hint).changed()
+                && let Err(e) = set_config_value(&self.path, "desenvolvedor", if self.desenvolvedor { "true" } else { "false" })
+            {
+                self.desenvolvedor = !self.desenvolvedor;
                 self.status = e;
             }
             ui.add_space(8.0);

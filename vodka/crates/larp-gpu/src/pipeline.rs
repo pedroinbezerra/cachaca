@@ -137,7 +137,25 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>, std::hash::BuildHasherDefault<HashBytes>>>> =
+    Mutex::new(None);
+
+/// The key is a blake3 hash already: its first eight bytes are its place.
+#[derive(Default)]
+struct HashBytes(u64);
+
+impl std::hash::Hasher for HashBytes {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(first) = bytes.first_chunk() {
+            self.0 = u64::from_le_bytes(*first);
+        }
+    }
+    /// The array's length, the same for every key.
+    fn write_usize(&mut self, _: usize) {}
+}
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -211,6 +229,23 @@ pub(crate) fn shed_dxil() {
         tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
 }
+/// [`shed_dxil`] on a thread of its own, one at a time: it reads each held
+/// shader's entry back from disk, which the caller need not wait for.
+pub(crate) fn shed_dxil_apart() {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if !shed_dxil_enabled() || RUNNING.swap(true, Acquire) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-shed-dxil".into()).spawn(|| {
+        shed_dxil();
+        RUNNING.store(false, Release);
+    });
+    if spawned.is_err() {
+        RUNNING.store(false, Release);
+        shed_dxil();
+    }
+}
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shared_shader(stage, blake3::hash(bytes), Cow::Borrowed(bytes))
@@ -221,17 +256,22 @@ fn shared_shader<B>(stage: &'static str, full: blake3::Hash, bytes: B) -> Arc<Sh
 where
     B: std::ops::Deref<Target = [u8]> + Into<created::ContainerBytes>,
 {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
-        // On a hit the guard drops before the unused replay bytes are freed.
+    let lock = || SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shader) = lock().as_ref().and_then(|m| m.get(full.as_bytes())) {
+        return Arc::clone(shader);
+    }
+    // Read and copy the container with no lock held; another thread may have
+    // added it meanwhile.
+    let cull = crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes);
+    let container: created::ContainerBytes = bytes.into();
+    let mut shaders = lock();
+    match shaders.get_or_insert_with(Default::default).entry(*full.as_bytes()) {
         Entry::Occupied(entry) => Arc::clone(entry.get()),
         Entry::Vacant(entry) => {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let cull = crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes);
-            let container: created::ContainerBytes = bytes.into();
+            diagnostico::soma(&KEPT[0], 1);
             // Mapped containers are the file's pages, not memory kept.
             if matches!(container, created::ContainerBytes::Owned(_)) {
-                KEPT[1].fetch_add(container.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                diagnostico::soma(&KEPT[1], container.len() as u64);
             }
             let shader = Arc::new(Shader {
                 stage,
@@ -282,8 +322,8 @@ impl Translated {
         let bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut self.host.dxil));
         let len = bytes.len() as u64;
         *self.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
-        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        KEPT[3].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        diagnostico::soma(&KEPT[2], 1);
+        diagnostico::soma(&KEPT[3], len);
     }
     /// Returns the shared binding plan computed once for this translation.
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
@@ -430,10 +470,9 @@ impl Shader {
                     if let [made, left] = t.host.lds_meetings
                         && made + left > 0
                     {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        LDS_MEETINGS[0].fetch_add(1, Relaxed);
-                        LDS_MEETINGS[1].fetch_add(u64::from(made), Relaxed);
-                        LDS_MEETINGS[2].fetch_add(u64::from(left), Relaxed);
+                        diagnostico::soma(&LDS_MEETINGS[0], 1);
+                        diagnostico::soma(&LDS_MEETINGS[1], u64::from(made));
+                        diagnostico::soma(&LDS_MEETINGS[2], u64::from(left));
                         tracing::debug!(
                             hash = %self.hash,
                             made,
@@ -538,6 +577,12 @@ impl Shader {
         if self.container.is_empty() {
             return self.translated();
         }
+        self.unpromoted_kept(quad)
+    }
+
+    /// [`Self::unpromoted_translated`] of a shader with a container: kept for the
+    /// process, so a stage holds on to it.
+    pub(crate) fn unpromoted_kept(&self, quad: bool) -> Option<&'static Translated> {
         static UNPROMOTED: std::sync::LazyLock<
             Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
         > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -666,8 +711,8 @@ fn shed_slot(
     }
     let taken = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()?;
     let len = taken.len() as u64;
-    KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::tira(&KEPT[2], 1);
+    diagnostico::tira(&KEPT[3], len);
     Some(len)
 }
 /// The time taken to have a shader's translation (or its quad mask
@@ -688,14 +733,14 @@ fn timed_result(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Opti
     if let Some(t) = cell.get() {
         return t;
     }
-    let began = std::time::Instant::now();
+    let began = diagnostico::Relogio::agora();
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
         init()
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::soma(&TRANSLATION_NS[usize::from(!made_here)], ns);
     t
 }
 
@@ -770,6 +815,7 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
+    crate::ajuste::troca(hash, &mut host.dxil);
     let stripped = !without && crate::shader_cache::postfx_strips(container).any();
     if stripped && crate::shader_replace::has(hash, stage) {
         tracing::info!(
@@ -1768,8 +1814,8 @@ mod shed_tests {
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
-            KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            diagnostico::tira(&KEPT[2], 1);
+            diagnostico::tira(&KEPT[3], bytes.len() as u64);
         }
     }
     #[test]

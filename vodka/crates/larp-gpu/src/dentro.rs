@@ -387,6 +387,7 @@ pub(crate) fn report() {
     let frames = now.wrapping_sub(FRAME.swap(now, Relaxed)).max(1) as f64;
     crate::draw::promoted_srv_report(frames);
     census_report(frames);
+    alone_report(frames);
     static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let at = (std::time::Instant::now(), ticks());
@@ -401,6 +402,11 @@ pub(crate) fn report() {
     let e = |i: C| n[i as usize];
     let finer: Vec<String> = FINER.iter().map(|&(i, name)| format!("{name} {:.2} ms ({:.0})", ms(i), k(i))).collect();
     tracing::info!("dentro da traducao, em detalhe: {}", finer.join("; "));
+    tracing::info!(
+        "texturas livres de anotacao, vistas feitas desde o comeco: livres {}; fora: por copia {}, \
+         sem textura {}, estado proprio {}",
+        FIRMES[0].load(Relaxed), FIRMES[1].load(Relaxed), FIRMES[2].load(Relaxed), FIRMES[3].load(Relaxed),
+    );
     tracing::info!(
         "atalho das vistas, por quadro: acertos {:.0}, ausentes {:.0}, nao prontas {:.0}; zerado {:.0}: lista {:.0}, \
          mudanca {:.0}, moved {:.0}, published {:.0}",
@@ -432,4 +438,40 @@ pub(crate) fn report() {
         e(C::ByMoved), e(C::ByPublished), e(C::ByTexture), e(C::ByObjects), e(C::ByLive), e(C::ByHeap), e(C::Tables),
         e(C::TablesFrame), e(C::TablesBefore), e(C::Entries), e(C::EntriesFrame), e(C::EntriesBefore),
     );
+}
+
+/// Entradas lidas das tabelas montadas, por que a placa não as leria sozinha: 0, leria; escrita; constante fora do heap;
+/// vista própria da lista; textura com trabalho; buffer com trabalho.
+static ALONE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Tabelas: todas, as que ela leria inteiras, as que só não leria por escritas, só por constantes fora, só por buffers.
+static ALONE_TABLES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn alone(why: usize) {
+    ALONE[why].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn alone_table(why: u32) {
+    let why = why & !1;
+    for (n, is) in ALONE_TABLES.iter().zip([true, why == 0, why == 2, why == 4, why == 32]) {
+        n.fetch_add(u64::from(is), Relaxed);
+    }
+}
+
+fn alone_report(frames: f64) {
+    let of = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
+    let (e, t): (Vec<f64>, Vec<f64>) = (ALONE.iter().map(of).collect(), ALONE_TABLES.iter().map(of).collect());
+    tracing::info!(
+        "placa sozinha, por quadro: tabelas {:.0}, leria inteiras {:.0}, falta so escrita {:.0}, so constante fora {:.0}, so buffer \
+         {:.0}. Entradas lidas: leria {:.0}, escrita {:.0}, constante fora {:.0}, vista propria {:.0}, textura {:.0}, buffer {:.0}",
+        t[0], t[1], t[2], t[3], t[4], e[0], e[1], e[2], e[3], e[4], e[5],
+    );
+}
+
+static FIRMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Uma vista de textura foi feita: 0, a leitura dela não deve nada à lista; senão, por que deve.
+pub(crate) fn firme(why: usize) {
+    if on() {
+        FIRMES[why].fetch_add(1, Relaxed);
+    }
 }

@@ -604,6 +604,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/key.rs", "manifest", "TABLE", Memo),
     ("emit/key.rs", "module", "FACTS", Setting("facts")),
     ("emit/key.rs", "module", "SETTINGS_GEN", Memo),
+    ("emit/key.rs", "audit", "SET", Memo),
     ("emit/lower.rs", "tls", "PROMOTE_CBVS_DISABLED", ThreadScope),
     ("emit/lower.rs", "tls", "ABI_SHRINK", ThreadScope),
     (
@@ -788,6 +789,7 @@ fn literal_switches_are_classified() {
         ("emit/key.rs", "std::env::var_os(name)"),
         ("emit/key.rs", "std::env::var_os(name)"),
         ("emit/key.rs", "std::env::var_os(name)"),
+        ("emit/key.rs", "std::env::var_os(audit)"),
     ];
     for (path, text) in all_sources() {
         let path = path.strip_prefix("src/").unwrap();

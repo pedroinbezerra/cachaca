@@ -30,7 +30,7 @@ use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
-/// Bytes of an arena in the card's memory ([`crate::alternar::sends_in_vram`]):
+/// Bytes of an arena in the card's memory:
 /// smaller, since every user keeps some and they take the card's memory.
 const CARD_ARENA: u64 = 4 << 20;
 /// Set once the host refuses an arena in the card's memory: none is asked again.
@@ -39,7 +39,7 @@ static NO_CARD_ARENAS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Whether new pieces go straight into the card's memory, which the CPU maps
 /// (write-combined, as upload memory is: written, never read).
 fn card_wanted() -> bool {
-    crate::alternar::sends_in_vram() && !NO_CARD_ARENAS.load(std::sync::atomic::Ordering::Relaxed)
+    !NO_CARD_ARENAS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// An upload of more than this gets a buffer of its own.
@@ -183,9 +183,14 @@ impl<B> Staging<B> {
     /// Submission `number` takes one piece of `arena`. Only the highest
     /// submission's completion, with no waiting pieces, permits a rewind.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_many(arena, number, 1);
+    }
+
+    /// [`Staging::taken`] of `pieces` pieces of `arena` at once.
+    pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.waiting = usage.waiting.saturating_sub(pieces);
             usage.sent_in = usage.sent_in.max(number);
         }
     }
@@ -340,7 +345,7 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         if !self.own && card_wanted() {
-            if let Some((buffer, data)) = host.card_mapped_buffer(crate::hostmem::Pool::Upload, CARD_ARENA) {
+            if let Some((buffer, data)) = host.card_mapped_unzeroed(crate::hostmem::Pool::Upload, CARD_ARENA) {
                 let name = self.name;
                 crate::host::name(&buffer, || name.into());
                 (self.made)(true, CARD_ARENA);
@@ -373,7 +378,9 @@ pub(crate) struct Made {
 mod tests {
     use super::*;
 
+    /// (With it no test asks for the card's memory: these arenas are the host's.)
     fn arena(id: usize, left: u64, waiting: u32, sent_in: u64) -> Option<Arena<usize>> {
+        NO_CARD_ARENAS.store(true, std::sync::atomic::Ordering::Relaxed);
         Some(Arena {
             buffer: id,
             data: std::ptr::null_mut(),

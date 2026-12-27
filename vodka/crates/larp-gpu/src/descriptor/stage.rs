@@ -428,7 +428,7 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 
 impl FrameSet {
     fn new() -> Arc<Self> {
-        SETS[0].fetch_add(1, Relaxed);
+        diagnostico::soma(&SETS[0], 1);
         let set = Arc::new(FrameSet {
             serial: SERIALS.fetch_add(1, Relaxed),
             filter: RangeFilter::new(),
@@ -487,7 +487,7 @@ impl Drop for FrameSet {
     /// only then do they wait, with its views and resources ([`retire`]).
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
-        SETS[0].fetch_sub(1, Relaxed);
+        diagnostico::tira(&SETS[0], 1);
         // No list can name an empty set. Account for it as usual without
         // queuing one empty record per exited thread behind a live list.
         if inner.slots.is_empty() {
@@ -575,8 +575,8 @@ impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
         let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
-        SETS[2].fetch_add(1, Relaxed);
-        SETS[3].fetch_add(slots.len() as u64, Relaxed);
+        diagnostico::soma(&SETS[2], 1);
+        diagnostico::soma(&SETS[3], slots.len() as u64);
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
@@ -749,7 +749,7 @@ pub(crate) fn mips_changed(handles: &[u64]) {
     ] {
         if let Some(ranged) = index.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let (looked, searched) = ranged.meeting_mips(handles, |i, &generation| {
-                clear_answer(table.made(i), generation);
+                clear_answer(table.made_with_page(i), generation);
             });
             count_n(counter, looked);
             count_n(N::Searched, searched);
@@ -763,10 +763,11 @@ pub(crate) fn mips_changed(handles: &[u64]) {
     note_published();
 }
 
-fn clear_answer(entry: Option<&Entry>, generation: u32) {
-    if let Some(e) = entry {
+fn clear_answer(entry: Option<(&Page, &Entry)>, generation: u32) {
+    if let Some((page, e)) = entry {
         let key = e.key.load(Acquire);
         if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+            page.sem_vaga(e);
             moved_now();
             count(N::Cleared);
         }
@@ -859,7 +860,7 @@ fn invalidate(ranges: impl Iterator<Item = (u64, u64)> + Clone, buffer: bool) {
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         for (start, end) in ranges.clone() {
             let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-                clear_answer(entry_made(i), generation);
+                clear_answer(TABLE.made_with_page(i), generation);
             });
             count_n(N::Looked, looked);
             count_n(N::Searched, searched);
@@ -869,7 +870,7 @@ fn invalidate(ranges: impl Iterator<Item = (u64, u64)> + Clone, buffer: bool) {
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         for (start, end) in ranges.clone() {
             let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-                clear_answer(PLACED_TABLE.made(i), generation);
+                clear_answer(PLACED_TABLE.made_with_page(i), generation);
             });
             count_n(N::LookedPlaced, looked);
             count_n(N::Searched, searched);
@@ -1170,6 +1171,43 @@ struct Entry {
 }
 const _: () = assert!(std::mem::size_of::<Entry>() == 64);
 const HAS_WHY: u32 = 1 << 16;
+/// In an entry's `meta`: a list that reads the view has nothing to do for it
+/// ([`firm`]). Said once, where the view is put in its entry; whatever would
+/// make it another view ends the entry.
+const FIRM: u32 = 1 << 17;
+
+/// Whether a list that reads `kept` has nothing to do for it (`crate::draw`'s
+/// `readable`): a view placed in a streamed texture's memory that shows that
+/// memory alone, or a texture read as it is. The view holds the texture until
+/// the lists that could name it end, its layout never changes, and the title
+/// orders its own writes. One the layer keeps in a state of its own is back in
+/// it before any draw (`HostList::own_reads_back`), if shaders never write it.
+/// A depth texture is given its twin's writes at the title's barriers, never at
+/// a read. A read in another format of a texture its command also writes is told
+/// by the write. Not so an alias (a copy per use). Nor has it for a buffer in the title's graphics heap, fed by
+/// the title's own writes: its copy lives as long as the heap, and what shaders
+/// write stays in it.
+fn firm(kept: &Kept) -> bool {
+    if !kept.is_texture {
+        return kept.resolved.as_ref().is_some_and(|(copy, ..)| copy.fed());
+    }
+    let Some(t) = kept.texture.as_ref() else { return false };
+    match t.placed.as_ref().unwrap_or(&kept.view) {
+        View::Placed(false, ..) => t.placed.is_none(),
+        View::Shader(..) => {
+            const READ: u32 = 0x40 | 0x80;
+            let why = match &t.side.copy {
+                _ if t.side.alias.is_some() => 1,
+                None => 2,
+                Some(c) if c.rest().is_some_and(|r| r & READ != READ || c.flags() & 0x7 != 0) => 3,
+                Some(_) => 0,
+            };
+            crate::dentro::firme(why);
+            why == 0
+        }
+        _ => false,
+    }
+}
 
 impl Entry {
     // Only the kept lock holder can replace a payload. Independent invalidators
@@ -1230,13 +1268,17 @@ const PAGES: usize = 1 << 10;
 struct Page {
     live: AtomicU32,
     held: [AtomicU64; PAGE / 64],
+    /// The firm views' slots ([`vaga`]), a word each; 0 none.
+    vagas: [AtomicU64; PAGE],
+    /// Those read by [`vaga`] since the last sweep, a bit each.
+    lidas: [AtomicU64; PAGE / 64],
     entries: Box<[Entry]>,
 }
 
 impl Page {
     /// Entry `e`'s word of [`Page::held`] and its bit there.
     fn place(&self, e: &Entry) -> (&AtomicU64, u64) {
-        let n = (std::ptr::from_ref(e) as usize - self.entries.as_ptr() as usize) / std::mem::size_of::<Entry>();
+        let n = self.numero(e);
         (&self.held[n / 64], 1 << (n % 64))
     }
 
@@ -1252,6 +1294,29 @@ impl Page {
         let (word, bit) = self.place(e);
         word.fetch_and(!bit, Release);
         self.live.fetch_sub(1, AcqRel);
+    }
+
+    /// Entry `e` answers by [`vaga`] no more: after its key is revoked.
+    fn sem_vaga(&self, e: &Entry) {
+        self.vagas[self.numero(e)].store(0, Release);
+    }
+
+    fn numero(&self, e: &Entry) -> usize {
+        ((std::ptr::from_ref(e) as usize - self.entries.as_ptr() as usize) / std::mem::size_of::<Entry>()) % PAGE
+    }
+
+    /// Notes the views read by [`vaga`] since the last sweep as used at `now`.
+    fn nota_lidas(&self, now: u64) {
+        for (w, word) in self.lidas.iter().enumerate() {
+            if word.load(Relaxed) == 0 {
+                continue;
+            }
+            let mut left = word.swap(0, Relaxed);
+            while left != 0 {
+                touch(&self.entries[w * 64 + left.trailing_zeros() as usize].used, now);
+                left &= left - 1;
+            }
+        }
     }
 
     /// The entries that hold a kept view, by number.
@@ -1290,6 +1355,8 @@ impl Table {
             Box::new(Page {
                 live: AtomicU32::new(0),
                 held: [const { AtomicU64::new(0) }; PAGE / 64],
+                vagas: [const { AtomicU64::new(0) }; PAGE],
+                lidas: [const { AtomicU64::new(0) }; PAGE / 64],
                 entries: (0..PAGE).map(|_| Entry::default()).collect(),
             })
         });
@@ -1336,6 +1403,66 @@ impl Table {
     fn made(&self, i: u32) -> Option<&Entry> {
         Some(self.made_with_page(i)?.1)
     }
+}
+
+/// Where a list finds a view a read of which needs nothing of it ([`firm`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Vaga {
+    pub(crate) index: u32,
+    pub(crate) texture: bool,
+    pub(crate) shape: u8,
+    pub(crate) shift: u8,
+}
+
+impl Vaga {
+    /// In a word: the slot (22 bits), the texture bit, the shape (8), the
+    /// shift in dwords (3), the generation (30). None if it does not fit.
+    fn palavra(self, generation: u32) -> Option<u64> {
+        let fits = self.index < 1 << 22 && self.shift & !0x1c == 0 && (1..1 << KIND_SHIFT).contains(&generation);
+        fits.then(|| {
+            u64::from(generation) << 34
+                | u64::from(self.shift >> 2) << 31
+                | u64::from(self.shape) << 23
+                | u64::from(self.texture) << 22
+                | u64::from(self.index)
+        })
+    }
+
+    #[inline(always)]
+    fn de(word: u64, generation: u32) -> Option<Self> {
+        (word != 0 && (word >> 34) as u32 == generation).then_some(Self {
+            index: word as u32 & 0x3f_ffff,
+            texture: word >> 22 & 1 != 0,
+            shape: (word >> 23) as u8,
+            shift: ((word >> 31) as u8 & 7) << 2,
+        })
+    }
+}
+
+/// The slot of record `r`'s view, for a live list's read of it, in a load:
+/// the title's record names the view by number, and whoever makes or ends the
+/// view writes the number's word ([`put_kept`], [`clear_answer`]). None for a
+/// view not made yet or one whose read is the list's work ([`firm`]).
+#[inline(always)]
+pub(crate) fn vaga(r: &Record) -> Option<Vaga> {
+    let (table, i, generation) = match r.generation >> KIND_SHIFT {
+        0 => (&TABLE, r.i, r.generation),
+        PLACED | MIP => {
+            let (i, generation) = carried_entry(r)?;
+            (&PLACED_TABLE, i, generation)
+        }
+        _ => return None,
+    };
+    let page = table.ptrs.get(i as usize / PAGE)?.load(Acquire);
+    // SAFETY: as in `made_with_page`.
+    let page = unsafe { page.as_ref()? };
+    let n = i as usize % PAGE;
+    let vaga = Vaga::de(page.vagas[n].load(Acquire), generation)?;
+    let (word, bit) = (&page.lidas[n / 64], 1 << (n % 64));
+    if word.load(Relaxed) & bit == 0 {
+        word.fetch_or(bit, Relaxed);
+    }
+    Some(vaga)
 }
 
 static TABLE: Table = Table::new();
@@ -1512,6 +1639,38 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 /// generation. Called at the title's write of the
 /// view; none when the table is full.
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VODKA_AUD_NAMED_CACHE").map_or(true, |v| v.trim() != "0")) {
+        return named_locked(key, place);
+    }
+    NAMED_NEAR.with(|near| {
+        let at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - NEAR.ilog2())) as usize;
+        let slot = &near[at & (NEAR - 1)];
+        let (of, i, generation) = slot.get();
+        // [`end_places`] takes a key out of [`Named::by_record`] only as it
+        // moves its entry's generation: at the same generation the entry is
+        // still this key's. A record's key is never 0.
+        if of == key && PLACED_TABLE.made(i).is_some_and(|e| e.generation.load(Acquire) == generation) {
+            count(N::NamedAgain);
+            return Some((i, generation));
+        }
+        let (i, generation) = named_locked(key, place)?;
+        slot.set((key, i, generation));
+        Some((i, generation))
+    })
+}
+
+/// The answers [`named`] keeps per thread (a power of two).
+const NEAR: usize = 2048;
+
+thread_local! {
+    /// (key, entry, generation), by the key's hash: a view the title makes
+    /// again is answered with no lock all threads share.
+    static NAMED_NEAR: Box<[std::cell::Cell<(u64, u32, u32)>]> = vec![std::cell::Cell::new((0, 0, 0)); NEAR].into_boxed_slice();
+}
+
+/// [`named`] in [`NAMED`].
+fn named_locked(key: u64, place: u64) -> Option<(u32, u32)> {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
     if let Some(&found) = named.by_record.get(&key) {
@@ -1556,7 +1715,7 @@ fn end_places(named: &mut Named, places: impl IntoIterator<Item = u64>) {
     for place in places {
         for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
             named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
+            if let Some((page, e)) = PLACED_TABLE.made_with_page(i) {
                 // The generation first: a making that stores its view after
                 // this looks at it again and clears what it stored
                 // ([`take_entry`]).
@@ -1565,6 +1724,7 @@ fn end_places(named: &mut Named, places: impl IntoIterator<Item = u64>) {
                 if e.key.swap(0, AcqRel) != 0 {
                     moved_now();
                 }
+                page.sem_vaga(e);
             }
             named.free.push(i);
             count(N::NamedEnded);
@@ -1676,6 +1836,8 @@ pub(crate) struct QuickMeta {
     pub(crate) index: u32,
     pub(crate) texture: bool,
     pub(crate) carried: bool,
+    /// A read of it needs nothing of the list ([`firm`]).
+    pub(crate) firm: bool,
     pub(crate) shape: u8,
     pub(crate) shift: u8,
 }
@@ -1700,7 +1862,7 @@ pub(crate) fn quick_meta(r: &Record) -> Option<QuickMeta> {
         PLACED => {
             let c = carried(r)?;
             let (shape, shift) = slot_meta(c.index);
-            return Some(QuickMeta { index: c.index, texture: false, carried: true, shape, shift });
+            return Some(QuickMeta { index: c.index, texture: false, carried: true, firm: false, shape, shift });
         }
         _ => return None,
     };
@@ -1709,6 +1871,7 @@ pub(crate) fn quick_meta(r: &Record) -> Option<QuickMeta> {
         index: key as u32,
         texture: (key >> 32) as u32 & TEXTURE != 0,
         carried: false,
+        firm: meta & FIRM != 0,
         shape: meta as u8,
         shift: (meta >> 8) as u8,
     })
@@ -1995,16 +2158,6 @@ fn take_entry_resolved_slow(r: &Record, entry: Option<(u32, u32)>) -> Got {
     take_entry_with(r, entry, true)
 }
 
-/// The entry a staged record's view is kept in, if its page is made.
-#[inline(always)]
-fn entry_of(r: &Record) -> Option<&'static Entry> {
-    match r.generation >> KIND_SHIFT {
-        0 => entry_made(r.i),
-        PLACED | MIP if r.carried[3] == ENTRY => PLACED_TABLE.made(r.carried[0]),
-        _ => None,
-    }
-}
-
 /// Single-snapshot fused probe and take for staged view records.
 /// Performs at most one `Table::made` + `Entry::snapshot` (or one `carried`
 /// check for per-frame buffer records): if `try_quick` accepts the `QuickMeta`
@@ -2029,9 +2182,14 @@ pub(crate) fn probe_or_take<R>(
                 let texture = (key >> 32) as u32 & TEXTURE != 0;
                 let shape = meta as u8;
                 let shift = (meta >> 8) as u8;
-                let has_why = meta & HAS_WHY != 0;
+                let (has_why, firm) = (meta & HAS_WHY != 0, meta & FIRM != 0);
+                // Taken at its first sight in a list with nothing more: its
+                // use is noted here, as `Fast` notes the others'.
+                if firm {
+                    touch(&e.used, now());
+                }
                 if !has_why
-                    && let Some(done) = try_quick(QuickMeta { index, texture, carried: false, shape, shift })
+                    && let Some(done) = try_quick(QuickMeta { index, texture, carried: false, firm, shape, shift })
                 {
                     return ProbeOrTake::Quick(done);
                 }
@@ -2059,9 +2217,14 @@ pub(crate) fn probe_or_take<R>(
                 let texture = (key >> 32) as u32 & TEXTURE != 0;
                 let shape = meta as u8;
                 let shift = (meta >> 8) as u8;
-                let has_why = meta & HAS_WHY != 0;
+                let (has_why, firm) = (meta & HAS_WHY != 0, meta & FIRM != 0);
+                // Taken at its first sight in a list with nothing more: its
+                // use is noted here, as `Fast` notes the others'.
+                if firm {
+                    touch(&e.used, now());
+                }
                 if !has_why
-                    && let Some(done) = try_quick(QuickMeta { index, texture, carried: false, shape, shift })
+                    && let Some(done) = try_quick(QuickMeta { index, texture, carried: false, firm, shape, shift })
                 {
                     return ProbeOrTake::Quick(done);
                 }
@@ -2082,7 +2245,7 @@ pub(crate) fn probe_or_take<R>(
                 let (shape, shift) = slot_meta_of(c.index);
                 #[cfg(not(feature = "diagnostics"))]
                 if let Some(done) =
-                    try_quick(QuickMeta { index: c.index, texture: false, carried: true, shape, shift })
+                    try_quick(QuickMeta { index: c.index, texture: false, carried: true, firm: false, shape, shift })
                 {
                     return ProbeOrTake::Quick(done);
                 }
@@ -2222,10 +2385,17 @@ fn put_kept(page: &Page, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kep
     }
     let view = Arc::as_ptr(kept).cast_mut();
     let (shape, shift) = slot_meta(kept.staged.index);
-    let meta = u32::from(shape) | u32::from(shift) << 8;
+    let firm = firm(kept);
+    let meta = u32::from(shape) | u32::from(shift) << 8 | if firm { FIRM } else { 0 };
     #[cfg(feature = "diagnostics")]
     let meta = meta | if kept.staged.why != 0 { HAS_WHY } else { 0 };
     mark_published(&e.used);
+    // Before the key: whoever ends the view revokes the key and then this.
+    let texture = (new >> 32) as u32 & TEXTURE != 0;
+    let word = firm
+        .then(|| Vaga { index: new as u32, texture, shape, shift }.palavra((new >> 32) as u32 & !TEXTURE))
+        .flatten();
+    page.vagas[page.numero(e)].store(word.unwrap_or(0), Release);
     let was = e.publish(view, kept.key, meta, new);
     if was != 0 && was != new {
         moved_now();
@@ -2377,6 +2547,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     // Its resource released while it was made (`forgot` found its key
     // not yet there): forgotten here.
     if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
+        page.sem_vaga(e);
         moved_now();
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
@@ -2465,6 +2636,7 @@ fn take_entry_with(r: &Record, entry: Option<(u32, u32)>, make: bool) -> Got {
     // The entry ended while its view was made ([`left`] found its key not
     // yet there): forgotten here.
     if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
+        page.sem_vaga(e);
         moved_now();
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
@@ -2963,8 +3135,8 @@ impl Mine {
 /// the caller can retire any kept view after dropping `VIEWS`.
 pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    let entry = entry_made(i);
-    if let Some(e) = entry {
+    let entry = TABLE.made_with_page(i);
+    if let Some((_, e)) = entry {
         e.generation.store(((generation + 1) & super::GENERATIONS).max(1), Release);
     }
     clear_answer(entry, generation);
@@ -2987,8 +3159,9 @@ fn forgot_in(
     if (held.as_ref()?.key >> 32) as u32 != generation {
         return None;
     }
-    clear_answer(Some(e), generation);
+    clear_answer(Some((page, e)), generation);
     e.used.store(0, Relaxed);
+    page.sem_vaga(e);
     // Its key cleared, then its place: it answers no more, and ends.
     e.detach();
     let kept = held.take()?;
@@ -3144,6 +3317,7 @@ pub(crate) fn sweep() {
             if page.live.load(Acquire) == 0 {
                 continue;
             }
+            page.nota_lidas(now);
             for (n, e) in page.held() {
                 let used = e.used.load(Relaxed);
                 if used + IDLE_FRAMES >= now && e.key.load(Acquire) != 0 {
@@ -3151,6 +3325,7 @@ pub(crate) fn sweep() {
                 }
                 let Some(mut held) = claim_idle(e, now) else { continue };
                 e.used.store(0, Relaxed);
+                page.sem_vaga(e);
                 // Its key cleared, then its place: it answers no more, and
                 // ends.
                 e.detach();
@@ -3677,6 +3852,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_name_kept_by_the_thread_ends_with_its_entry() {
+        if run_isolated("descriptor::stage::tests::a_name_kept_by_the_thread_ends_with_its_entry") {
+            return;
+        }
+        let (key, addr) = (0x5a5b_0000_0000_0001, 0x30000);
+        let first = named(key, addr).unwrap();
+        assert_eq!(named(key, addr), Some(first));
+        left(addr, addr + 1);
+        // The number is given out again, to another record.
+        let other = named(key + 1, addr).unwrap();
+        assert_eq!(other.0, first.0);
+        let again = named(key, addr).unwrap();
+        assert_ne!(again, first);
+        assert_ne!(again.0, other.0);
+        assert_eq!(named(key, addr), Some(again));
+    }
+
+    #[test]
     fn placed_mip_changed_revokes_ranged_and_named_srvs() {
         if run_isolated("descriptor::stage::tests::placed_mip_changed_revokes_ranged_and_named_srvs") {
             return;
@@ -3802,6 +3995,52 @@ pub(super) mod tests {
         });
         publish(42);
         assert_eq!(e.snapshot(9, None).unwrap().0 as u32, 42);
+    }
+
+    #[test]
+    fn a_palavra_da_vaga_guarda_tudo_e_so_responde_a_sua_geracao() {
+        for index in [0, 1, 196_607, (1 << 22) - 1] {
+            for (shape, shift, texture) in [(0, 0, false), (0x4b, 12, false), (0xff, 4, true)] {
+                let v = Vaga { index, texture, shape, shift };
+                for generation in [1, 77, (1 << KIND_SHIFT) - 1] {
+                    let word = v.palavra(generation).unwrap();
+                    assert_eq!(Vaga::de(word, generation), Some(v));
+                    assert_eq!(Vaga::de(word, generation ^ 2), None);
+                }
+            }
+        }
+        let v = Vaga { index: 5, texture: true, shape: 2, shift: 0 };
+        assert_eq!(Vaga { index: 1 << 22, ..v }.palavra(1), None);
+        assert_eq!(Vaga { shift: 0x80, ..v }.palavra(1), None);
+        assert_eq!(Vaga { shift: 2, ..v }.palavra(1), None);
+        assert_eq!(v.palavra(0), None);
+        assert_eq!(Vaga::de(0, 0), None);
+    }
+
+    /// Quem termina a vista apaga a vaga, e a leitura por ela conta como uso na varredura.
+    #[test]
+    fn a_vaga_some_com_a_vista_e_a_leitura_conta_como_uso() {
+        let (i, generation) = (PAGE as u32 * 1000 + 70, 9);
+        let (page, e) = TABLE.entry_with_page(i).unwrap();
+        let record = Record { i, generation, carried: [0; 5] };
+        let v = Vaga { index: 123, texture: true, shape: 2, shift: 0 };
+        let key = u64::from(generation | TEXTURE) << 32 | 123;
+        assert_eq!(vaga(&record), None);
+        page.vagas[70].store(v.palavra(generation).unwrap(), Release);
+        e.key.store(key, Release);
+        e.used.store(1, Relaxed);
+        assert_eq!(vaga(&record), Some(v));
+        assert_eq!(vaga(&Record { generation: 8, ..record }), None);
+        page.nota_lidas(40);
+        assert_eq!(e.used.load(Relaxed), 40);
+        page.nota_lidas(41);
+        assert_eq!(e.used.load(Relaxed), 40);
+        // De outra geração: nada muda.
+        clear_answer(Some((page, e)), 8);
+        assert_eq!(vaga(&record), Some(v));
+        clear_answer(Some((page, e)), generation);
+        assert_eq!(vaga(&record), None);
+        e.used.store(0, Relaxed);
     }
 
     #[test]
@@ -3969,6 +4208,8 @@ pub(super) mod tests {
             .map(|_| Page {
                 live: AtomicU32::new(0),
                 held: [const { AtomicU64::new(0) }; PAGE / 64],
+                vagas: [const { AtomicU64::new(0) }; PAGE],
+                lidas: [const { AtomicU64::new(0) }; PAGE / 64],
                 entries: (0..PAGE).map(|_| Entry::default()).collect(),
             })
             .collect();
@@ -5035,6 +5276,21 @@ pub(super) mod tests {
             _ => panic!("expected ProbeOrTake::Fast on quick rejection"),
         }
         assert_eq!(e.used.load(Relaxed), 51);
+
+        // A firm view says so, and its use is noted even where it is taken quickly.
+        e.used.store(0, Relaxed);
+        {
+            let _held = e.kept.lock().unwrap();
+            e.publish(Arc::as_ptr(&kept).cast_mut(), kept.key, meta | FIRM, key);
+        }
+        let firm_res = probe_or_take(&record, &live, |_| (0, 0), |q| {
+            assert_eq!((q.shape, q.shift), (2, 4));
+            q.firm.then_some(q.index)
+        });
+        assert!(matches!(firm_res, ProbeOrTake::Quick(77)));
+        assert_eq!(e.used.load(Relaxed), 51);
+        // Only a placed view that stands for no texture is firm.
+        assert!(!firm(&kept));
 
         // Odd seqlock version falls back to `Slow`.
         e.version.fetch_add(1, AcqRel);

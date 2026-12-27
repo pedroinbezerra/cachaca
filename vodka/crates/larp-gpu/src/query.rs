@@ -58,7 +58,7 @@ pub(crate) struct Answers {
 }
 
 impl Answers {
-    fn answer(&self, index: u32) -> usize {
+    pub(crate) fn answer(&self, index: u32) -> usize {
         std::ptr::from_ref(&self.words[index as usize][0]) as usize
     }
     #[cfg(feature = "diagnostics")]
@@ -142,7 +142,7 @@ static FUNCTIONS: Table<24> = {
 /// queries answered: the heap's answers (to be held by the resolving list)
 /// and the address of each answer of `first..first + n` that is in the heap
 /// (the rest are not resolved, counted). `None`: not one the layer answers.
-pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
+pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, std::ops::Range<u32>)> {
     count(C_RESOLVES + type_place(kind), 1);
     count(C_RESOLVED + type_place(kind), u64::from(n));
     if kind != OCCLUSION {
@@ -152,8 +152,7 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
     let end = first.saturating_add(n);
     let inside = end.min(heap.desc.count);
     count(C_RESOLVED_BEYOND, u64::from(end - inside.max(first)));
-    let at = (first..inside).map(|i| heap.answers.answer(i)).collect();
-    Some((heap.answers.clone(), at))
+    Some((heap.answers.clone(), first..inside.max(first)))
 }
 
 /// The answer at `at` (one of [`Answers`]), as the resolving list's landing

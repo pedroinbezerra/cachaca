@@ -15,9 +15,9 @@
 //!   and keep `LMB`/`RMB` on `RT`/`LT` for `SPEED 1 / 2 / 3` prompts.
 
 use std::cell::RefCell;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
 
@@ -648,6 +648,28 @@ fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
     }
 }
 
+/// A tag table (its address, its hashes' and their count) and the tag asked.
+type TagKey = (u64, u64, u32, u32);
+
+/// The tag's index in the table, `at` reading a hash. The last answer is kept:
+/// a hit is checked against the table before use, a miss stands for a second.
+fn tag_bit(key: TagKey, at: impl Fn(u32) -> u32) -> Option<u32> {
+    static LAST: Mutex<Option<(TagKey, Option<u32>, Instant)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, bit, when)) = *last
+        && k == key
+        && match bit {
+            Some(bit) => at(bit) == key.3,
+            None => when.elapsed() < Duration::from_secs(1),
+        }
+    {
+        return bit;
+    }
+    let bit = (0..key.2).find(|&i| at(i) == key.3);
+    *last = Some((key, bit, Instant::now()));
+    bit
+}
+
 unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
     if (veh_handle & 0x003e_0000) != 0x0004_0000 {
         return false;
@@ -679,9 +701,8 @@ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
             return false;
         }
         let max_bits = (limit as u32).min(4096);
-        let Some(bit) = (0..count).find(|&i| {
-            ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == tag_hash
-        }) else {
+        let at = |i: u32| ((hashes + u64::from(i) * 4) as *const u32).read_unaligned();
+        let Some(bit) = tag_bit((table, hashes, count, tag_hash), at) else {
             return false;
         };
         if bit >= max_bits {

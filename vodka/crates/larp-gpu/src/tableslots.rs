@@ -121,11 +121,11 @@ fn kind(handle: u64) -> (usize, String) {
 /// `base` in steps of the view heap's.
 pub fn table(place: usize, material: usize, table: usize, base: u64, slots: &[u32]) {
     const STEP: u64 = 32;
-    TABLES[place].fetch_add(1, Relaxed);
+    diagnostico::soma(&TABLES[place], 1);
     for (entry, &slot) in slots.iter().enumerate() {
         let handle = base.wrapping_add(u64::from(slot) * STEP);
         let (kind, what) = kind(handle);
-        ENTRIES[place][kind].fetch_add(1, Relaxed);
+        diagnostico::soma(&ENTRIES[place][kind], 1);
         if matches!(kind, TEXTURE | NULL_TEXTURE) {
             continue;
         }
@@ -142,7 +142,7 @@ pub fn table(place: usize, material: usize, table: usize, base: u64, slots: &[u3
                 seen.insert(key, Seen { frames: [frame; 2], times: 1, material });
                 true
             } else {
-                NOT_KEPT.fetch_add(1, Relaxed);
+                diagnostico::soma(&NOT_KEPT, 1);
                 false
             }
         };

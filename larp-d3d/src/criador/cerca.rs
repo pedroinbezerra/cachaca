@@ -105,11 +105,19 @@ fn espera_cercas() {
             }
         };
         let p = &p.0;
-        let (s, x): (Vec<_>, Vec<_>) = p.cercas.iter().map(|(c, v)| (super::cerca(c).cerca.0, *v)).unzip();
+        // Quase sempre uma cerca só: na pilha.
+        let (um, varios): (([_; 1], [_; 1]), (Vec<_>, Vec<_>));
+        let (s, x): (&[_], &[_]) = if let [(c, v)] = p.cercas.as_slice() {
+            um = ([super::cerca(c).cerca.0], [*v]);
+            (&um.0, &um.1)
+        } else {
+            varios = p.cercas.iter().map(|(c, v)| (super::cerca(c).cerca.0, *v)).unzip();
+            (&varios.0, &varios.1)
+        };
         let como = if p.todas { vk::SemaphoreWaitFlags::empty() } else { vk::SemaphoreWaitFlags::ANY };
         // SAFETY: o pedido segura as cercas. Com a placa perdida a espera acaba
         // com erro, e quem espera precisa acordar para saber.
-        if let Err(e) = unsafe { b.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().flags(como).semaphores(&s).values(&x), u64::MAX) } {
+        if let Err(e) = unsafe { b.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().flags(como).semaphores(s).values(x), u64::MAX) } {
             eprintln!("larp-d3d: espera de uma cerca: {e}");
         }
         // SAFETY: evento do jogo; se ele já o fechou, nada acontece.
@@ -122,7 +130,7 @@ fn espera_cercas() {
 pub static AVISOS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 fn anota(o_que: &str, c: &ID3D12Fence1, v: u64, e: HANDLE, r: &str) {
     static V: OnceLock<bool> = OnceLock::new();
-    if *V.get_or_init(|| std::env::var_os("VODKA_VIGIA").is_some_and(|v| v == "1")) {
+    if *V.get_or_init(|| diagnostico::ligado() && std::env::var_os("VODKA_VIGIA").is_some_and(|v| v == "1")) {
         let s = super::cerca(c);
         let t = std::thread::current();
         let l = format!("{o_que} {:?}={v} (em {}) evento {:?} {r} {:?}", s.cerca.0, s.cerca.valor(&placa().base), e.0, t.name().unwrap_or("?"));

@@ -1058,6 +1058,13 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            // `VODKA_AUD_14B3`: mesh programs, without the vote.
+            if self.mesh.is_some()
+                && passes & super::bitcode::opt::GUARDS != 0
+                && super::key::audit(super::key::Audit::A14B3)
+            {
+                self.m.guard_uniform_work();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

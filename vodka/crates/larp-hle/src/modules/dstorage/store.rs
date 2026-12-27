@@ -567,7 +567,7 @@ fn append_batch_with(
         }
     }
     if duplicates > 0 {
-        DUPLICATES.fetch_add(duplicates, Relaxed);
+        diagnostico::soma(&DUPLICATES, duplicates);
     }
     if pending.is_empty() {
         return Ok(());
@@ -693,8 +693,8 @@ fn append_batch_with(
             .entries
             .fetch_add((index.len() - before) as u64, Relaxed);
     }
-    STORED.fetch_add(stored_count, Relaxed);
-    STORED_BYTES.fetch_add(stored_bytes, Relaxed);
+    diagnostico::soma(&STORED, stored_count);
+    diagnostico::soma(&STORED_BYTES, stored_bytes);
     store.publish_usage(files.data_end, zlib_bytes);
     Ok(())
 }
@@ -846,11 +846,11 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
         _ => return None,
     }
     if request.options & MEMORY_SOURCE != 0 {
-        MEMORY.fetch_add(1, Relaxed);
+        diagnostico::soma(&MEMORY, 1);
         return None;
     }
     let Some(file) = file else {
-        UNKNOWN_FILE.fetch_add(1, Relaxed);
+        diagnostico::soma(&UNKNOWN_FILE, 1);
         return None;
     };
     Some(Wanted {
@@ -976,7 +976,7 @@ impl Wanted<'_> {
     pub(crate) fn get(&self) -> Option<Stored> {
         let store = current_store()?;
         if store.state.load(Acquire) != READY {
-            UNREADY.fetch_add(1, Relaxed);
+            diagnostico::soma(&UNREADY, 1);
             return None;
         }
         self.get_from(store)
@@ -984,21 +984,21 @@ impl Wanted<'_> {
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
         let Some(loc) = store.lookup(&self.key) else {
-            MISSES.fetch_add(1, Relaxed);
+            diagnostico::soma(&MISSES, 1);
             return None;
         };
         match self.read(store, loc) {
             Ok(stored) => {
-                HITS.fetch_add(1, Relaxed);
-                HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                diagnostico::soma(&HITS, 1);
+                diagnostico::soma(&HIT_BYTES, u64::from(loc.len));
                 Some(stored)
             }
             Err(Unread::NoReader) => {
-                UNREADY.fetch_add(1, Relaxed);
+                diagnostico::soma(&UNREADY, 1);
                 None
             }
             Err(Unread::Bad) => {
-                BAD.fetch_add(1, Relaxed);
+                diagnostico::soma(&BAD, 1);
                 store.evict(&self.key, loc);
                 None
             }
@@ -1080,7 +1080,7 @@ impl Wanted<'_> {
     /// The check's result: the stored bytes against a decode of the same
     /// request (`None`: the decode failed). The first mismatches are said.
     pub(crate) fn checked(&self, request: &Request, stored: &[u8], decoded: Option<&[u8]>) {
-        CHECKED.fetch_add(1, Relaxed);
+        diagnostico::soma(&CHECKED, 1);
         if decoded == Some(stored) {
             return;
         }
@@ -1306,6 +1306,8 @@ mod tests {
             append_entry(store, files, &entry, &mut Vec::new()).unwrap();
         };
         inflate_cache::tests::LIMIT.set(Some(1 << 20));
+        // (Kept from the second time on.)
+        assert!(matches!(inflate_cache::lookup(&req), inflate_cache::Lookup::Miss(_)));
         assert!(matches!(run(req), Served::Decoded));
         {
             let inflate_cache::Lookup::Hit(decoded) = inflate_cache::lookup(&req) else {
@@ -1325,6 +1327,8 @@ mod tests {
         req.source = std::ptr::from_ref(&second).cast();
         req.intermediate_size = u32::MAX;
         inflate_cache::tests::LIMIT.set(Some(1 << 20));
+        // (Kept from the second time on.)
+        assert!(matches!(inflate_cache::lookup(&req), inflate_cache::Lookup::Miss(_)));
         assert!(matches!(run(req), Served::Stored));
         assert!(matches!(inflate_cache::lookup(&req), inflate_cache::Lookup::Hit(_)));
         // RAM hits use the decoded path, bypassing both disk and the writer.

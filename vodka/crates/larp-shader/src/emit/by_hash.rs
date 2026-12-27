@@ -183,6 +183,53 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The test of the fill loop of the two temporal resolves of the reflections that [`CODE`]
+/// widens: where it is, the SGPRs whose product there is the screen's width over the
+/// reflections' (times two where the title takes every second texel), and the stretch of code
+/// that makes them. Where the product is 2 (the console, half resolution) a group reads only
+/// entries of x and y 0..7, all in the first two passes (i < 128: y = i >> 4 below 8), so
+/// the third pass ends early ([`crate::ir::build`] gives the test those SGPRs, the lowering
+/// compares with 64). Any other value keeps the three passes.
+pub(crate) struct ReflectionFill {
+    pub test: usize,
+    pub ratio: &'static [u8],
+    pub made: (usize, usize),
+}
+
+/// (length, the replaced words of [`CODE`] around the test and where they start, the fill).
+const REFLECTION_FILLS: [(usize, usize, [u32; 4], ReflectionFill); 2] = [
+    // 71883e40620a567a, CS_TemporalResolve2_Opaque_FrameStatistics
+    (
+        8512,
+        0x478,
+        [0xD834_0D04, 0x0000_0C13, 0x7DA6_0EFF, 0x0000_0080],
+        ReflectionFill { test: 0x480, ratio: &[46], made: (0x168, 0x198) },
+    ),
+    // 34992f2b65a789a5, TemporalResolve1_Alpha
+    (
+        9728,
+        0x470,
+        [0xD834_0D04, 0x0000_0F15, 0x7DA6_0CFF, 0x0000_0080],
+        ReflectionFill { test: 0x478, ratio: &[10, 30], made: (0x150, 0x198) },
+    ),
+];
+
+/// The fill of `code` (as [`replace_code`] left it), if it is one of the two.
+pub(crate) fn reflection_fill(code: &[u8]) -> Option<&'static ReflectionFill> {
+    if !super::key::audit(super::key::Audit::A14B1) {
+        return None;
+    }
+    REFLECTION_FILLS
+        .iter()
+        .find(|(len, at, words, _)| {
+            code.len() == *len
+                && code
+                    .get(*at..*at + 16)
+                    .is_some_and(|c| c.chunks_exact(4).zip(words).all(|(c, w)| c == w.to_le_bytes()))
+        })
+        .map(|f| &f.3)
+}
+
 /// Shared memory required by replacement code on every host, keyed by the same
 /// (length, FNV-1a) as CODE. The last field is the allocation in bytes.
 const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");

@@ -5,7 +5,7 @@ fn main() {}
 fn main() {
     use ash::vk::{self, AccessFlags2 as A, BufferUsageFlags as U, ImageUsageFlags as I, MemoryPropertyFlags as M, PipelineStageFlags2 as S, ShaderStageFlags as E};
     use larp_vk::{Base, fila::*, imagem::*, lista::*, memoria::Memoria, pipeline::*, raiz::*, shader::converte};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::OnceLock;
     static BUF: OnceLock<(vk::Buffer, u64)> = OnceLock::new();
     const NULA: vk::ImageView = vk::ImageView::null();
     unsafe {

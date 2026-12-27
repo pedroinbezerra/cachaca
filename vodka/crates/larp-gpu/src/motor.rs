@@ -64,7 +64,11 @@ pub(crate) unsafe fn deserialize(blob: *const u8, size: usize, iid: *const GUID,
 /// bytes another reads or writes.
 pub(crate) unsafe fn copy_regions(list: &ID3D12GraphicsCommandList, regions: &mut [crate::vk::Region]) {
     regions.sort_by_key(|&(to, from, _)| (to, from));
-    let mut places = Vec::with_capacity(regions.len());
+    // The thread's, kept from one call to the next.
+    thread_local! {
+        static PLACES: std::cell::Cell<Vec<ash::vk::BufferCopy>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut places = PLACES.take();
     for run in regions.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         places.clear();
         // (Vulkan takes no region of nothing.)
@@ -76,13 +80,8 @@ pub(crate) unsafe fn copy_regions(list: &ID3D12GraphicsCommandList, regions: &mu
             larp_d3d::lista::copia_regioes(list, to, from, &places).expect("a list of our own");
         }
     }
-}
-
-/// Whether a texture's subresources go up in one command ([`copy_places`]):
-/// off unless `VODKA_TEXTURA_JUNTA=1`.
-pub(crate) fn joins_textures() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| vulkan() && std::env::var("VODKA_TEXTURA_JUNTA").is_ok_and(|v| v.trim() == "1"))
+    places.clear();
+    PLACES.set(places);
 }
 
 /// Copies `places` of `buffer` into those subresources of `texture` in one
@@ -97,6 +96,14 @@ pub(crate) unsafe fn copy_places(
     places: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
 ) -> bool {
     larp_d3d::lista::sobe_textura(list, texture, buffer, places).unwrap_or(false)
+}
+
+/// As listas que esta thread entrega agora saem com o sinal que ela manda logo depois.
+pub(crate) fn sinal_vem() {
+    static LIGA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LIGA.get_or_init(|| std::env::var("VODKA_JUNTA_SINAL").map_or(true, |v| v.trim() != "0")) {
+        larp_d3d::lista::sinal_vem();
+    }
 }
 
 #[cfg(test)]

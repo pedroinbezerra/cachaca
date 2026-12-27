@@ -48,11 +48,11 @@ struct Envio {
     sinais: Vec<Marca>,
 }
 
-/// `VODKA_VIGIA=1`: quando uma fila passa 3 s sem andar, diz o que cada envio
+/// `VODKA_VIGIA=1`, no modo de desenvolvedor: quando uma fila passa 3 s sem andar, diz o que cada envio
 /// pendente espera e quanto falta.
 fn vigia_ligada() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("VODKA_VIGIA").is_some_and(|v| v == "1"))
+    *V.get_or_init(|| diagnostico::ligado() && std::env::var_os("VODKA_VIGIA").is_some_and(|v| v == "1"))
 }
 unsafe extern "C" {
     fn signal(qual: i32, trata: extern "C" fn(i32)) -> usize;
@@ -169,13 +169,6 @@ struct Preparo {
 }
 static PREPARO: Mutex<Option<Preparo>> = Mutex::new(None);
 
-/// `VODKA_PREPARO_JUNTO=1`: na fila gráfica, o preparo vai no mesmo
-/// `vkQueueSubmit2` das listas.
-fn preparo_junto() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("VODKA_PREPARO_JUNTO").is_some_and(|v| v == "1"))
-}
-
 /// Grava os preparos pendentes e os entrega a `envia` (a lista e o sinal
 /// dela), com `PREPARO` trancado; devolve o último.
 fn prepara(envia: impl FnOnce(vk::CommandBuffer, Marca) -> Result<()>) -> Result<Option<Marca>> {
@@ -210,6 +203,19 @@ fn prepara(envia: impl FnOnce(vk::CommandBuffer, Marca) -> Result<()>) -> Result
         }
     }
     Ok(t.as_ref().map(|t| (t.cerca.0, t.valor)))
+}
+
+thread_local! {
+    static SINAL_VEM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// O próximo `ExecuteCommandLists` desta thread é seguido, sem nada no meio, de um `Signal` na mesma fila: as listas
+/// esperam por ele.
+pub fn sinal_vem() {
+    SINAL_VEM.set(true);
+}
+/// Os `vkQueueSubmit2` feitos até agora.
+pub fn envios() -> u64 {
+    larp_vk::fila::ENVIOS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Fila {
@@ -260,7 +266,7 @@ impl Fila {
                 // SAFETY: o preparo está gravado; o jogo mantém as listas até
                 // uma cerca dizer que rodaram.
                 unsafe {
-                    if self.qual == 0 && preparo_junto() {
+                    if self.qual == 0 {
                         e.anota("listas", e.listas.len(), sinais);
                         fila.envia_juntos(&p.base, [(troca.as_slice(), &[c], &[sinal]), (&e.esperas, &e.listas, s)]).map_err(erro_r)?;
                         foi = true;
@@ -385,6 +391,7 @@ impl ID3D12CommandQueue_Impl for Fila_Impl {
     fn ExecuteCommandLists(&self, n: u32, p: *const Option<ID3D12CommandList>) {
         // SAFETY: o vetor do jogo.
         let v = unsafe { lista(p, n) }.unwrap_or_default();
+        let junta = SINAL_VEM.take();
         let Ok(fecho) = fecho(self.qual) else { return };
         let mut e = self.dentro.lock().unwrap();
         let antes = e.listas.len();
@@ -397,8 +404,9 @@ impl ID3D12CommandQueue_Impl for Fila_Impl {
         if e.listas.len() != antes {
             e.listas.push(fecho);
             // Já: o jogo espera o que as listas escrevem na memória, e nem sempre
-            // por uma cerca.
-            if let Err(x) = self.despacha(&mut e, &[]) {
+            // por uma cerca. Se quem chama avisou que o sinal vem em seguida, elas
+            // saem com ele, num envio só.
+            if !junta && let Err(x) = self.despacha(&mut e, &[]) {
                 eprintln!("larp-d3d: ExecuteCommandLists: {x}");
             }
         }

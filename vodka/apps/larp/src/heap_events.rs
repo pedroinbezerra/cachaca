@@ -94,7 +94,7 @@ const BIND_WHILE_SETTING: usize = 6;
 const BIND_WAITED: usize = 7;
 
 fn seen(what: usize, n: u64) {
-    SEEN[what].fetch_add(n, Ordering::Relaxed);
+    diagnostico::soma(&SEEN[what], n);
 }
 
 /// The flips between two lines of [`SEEN`].
@@ -219,7 +219,7 @@ extern "system" fn flipping() -> u64 {
         // cursors are those of the ending frame.
         unsafe { flip_ranges(t, *image) };
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
-        if flips % FLIPS_PER_LINE == 0 {
+        if flips % FLIPS_PER_LINE == 0 && diagnostico::ligado() {
             print_seen();
         }
     }
@@ -466,19 +466,28 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
-    let mut freed = Vec::new();
+    // The thread's vector of the enqueue before, so that an enqueue
+    // allocates nothing.
+    thread_local! {
+        static FREED: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut freed = FREED.take();
+    freed.clear();
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
             freed.push(memory);
             release_page(pool, memory, page);
         });
+        // Asked once a page, of a set that no longer grows.
+        freed.sort_unstable();
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+            if memory != 0 && memory != held.kept && freed.binary_search(&memory).is_err() {
                 heapfeed::written(memory, page, Event::TransientRetired);
             }
         });
     }
+    FREED.set(freed);
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
@@ -913,6 +922,10 @@ static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Con
 /// that binds take the lock only while some setter is in flight.
 static SETTING: AtomicUsize = AtomicUsize::new(0);
 
+/// Binds asleep in [`setters_done`]: written and read only under the lock of
+/// [`SETTERS`], so a setter leaving with none of them wakes nobody.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
 struct Setting(usize);
@@ -937,8 +950,11 @@ impl Drop for Setting {
             materials.swap_remove(i);
         }
         SETTING.fetch_sub(1, Ordering::SeqCst);
+        let waiting = WAITING.load(Ordering::Relaxed) != 0;
         drop(materials);
-        SETTERS.done.notify_all();
+        if waiting {
+            SETTERS.done.notify_all();
+        }
     }
 }
 
@@ -951,9 +967,11 @@ fn setters_done(material: usize) {
         return;
     }
     seen(BIND_WAITED, 1);
+    WAITING.fetch_add(1, Ordering::Relaxed);
     while materials.contains(&material) {
         materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
     }
+    WAITING.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// The instances of the material at `material`, as its writer left them.
@@ -1318,6 +1336,30 @@ unsafe fn instance_key(v: &ViewItems, image: usize, object: usize, pool: usize) 
     }
 }
 
+/// One group of the instance map at `at` (16 control bytes, then 16 entries
+/// of 8 bytes, the key first): `Some(true)` with `key` under `tag`,
+/// `Some(false)` when an empty control byte ends the search, `None` to go on.
+/// The control bytes are compared all at once.
+///
+/// # Safety
+/// The group's 16 control bytes and 16 entries are readable.
+#[inline]
+unsafe fn group_holds(at: usize, tag: u8, key: u32) -> Option<bool> {
+    use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+    // SAFETY: by the contract; SSE2 is part of x86-64.
+    unsafe {
+        let control = _mm_loadu_si128(at as *const _);
+        let mut hits = _mm_movemask_epi8(_mm_cmpeq_epi8(control, _mm_set1_epi8(tag as i8))) as u32;
+        while hits != 0 {
+            if load::<u32>(at + 16 + 8 * hits.trailing_zeros() as usize) == key {
+                return Some(true);
+            }
+            hits &= hits - 1;
+        }
+        (_mm_movemask_epi8(_mm_cmpeq_epi8(control, _mm_set1_epi8(0x80u8 as i8))) != 0).then_some(false)
+    }
+}
+
 /// Whether the frame's instance map holds `key`, probed as its inserter
 /// probes it (a group with an empty control byte ends the search).
 ///
@@ -1340,19 +1382,11 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
         let tag = (h & 0x7F) as u8;
         let mut group = (h >> 7) & (groups_n - 1);
         for _ in 0..groups_n {
-            let at = groups + v.map_group * group as usize;
-            let mut empty = false;
-            for i in 0..16 {
-                let control: u8 = load(at + i);
-                if control == tag && load::<u32>(at + 16 + 8 * i) == key {
-                    return true;
-                }
-                empty |= control == 0x80;
+            match group_holds(groups + v.map_group * group as usize, tag, key) {
+                Some(true) => return true,
+                Some(false) => return false,
+                None => group = (group + 1) & (groups_n - 1),
             }
-            if empty {
-                return false;
-            }
-            group = (group + 1) & (groups_n - 1);
         }
         false
     }
@@ -1395,6 +1429,9 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         if entries == 0 || count == 0 || count > WALK_GUARD {
             return original(vis);
         }
+        // The last object found held: a run of entries of one object is
+        // asked for once.
+        let held = std::cell::Cell::new(usize::MAX);
         let unheld = |i: usize| -> Option<(usize, u32, usize)> {
             let entry = entries + v.entry * i;
             let entity: usize = load(entry + v.entry_entity_at);
@@ -1402,9 +1439,16 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
                 return None;
             }
             let object: usize = load(entry + v.entry_object_at);
+            if object == held.get() {
+                return None;
+            }
             let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
             let key = instance_key(v, image, object, pool)?;
-            (!map_holds(v, image, key)).then_some((object, key, pool))
+            if map_holds(v, image, key) {
+                held.set(object);
+                return None;
+            }
+            Some((object, key, pool))
         };
         let Some(first) = (0..count).find(|&i| unheld(i).is_some()) else {
             return original(vis);
@@ -1687,5 +1731,47 @@ mod tests {
         println!(
             "card-range scratch A/B ({FRAMES} flips): fresh Vec = {fresh_ms:.2} ms; reused Vec = {reused_ms:.2} ms"
         );
+    }
+}
+
+#[cfg(test)]
+mod setter_tests {
+    use super::{Setting, setters_done, WAITING};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_group_of_the_instance_map_is_probed_as_byte_by_byte() {
+        let mut group = [0x80u8; 16 + 16 * 8];
+        let at = group.as_ptr() as usize;
+        // SAFETY: a whole group, in all the cases below.
+        let ask = |at| unsafe { super::group_holds(at, 0x12, 0xABCD) };
+        assert_eq!(ask(at), Some(false));
+        group[..16].fill(0x33);
+        assert_eq!(ask(at), None);
+        group[3] = 0x12;
+        group[9] = 0x12;
+        group[16 + 8 * 9..16 + 8 * 9 + 4].copy_from_slice(&0xABCDu32.to_le_bytes());
+        assert_eq!(ask(group.as_ptr() as usize), Some(true));
+        group[9] = 0x33;
+        assert_eq!(ask(group.as_ptr() as usize), None);
+    }
+
+    #[test]
+    fn a_bind_wakes_when_its_setter_leaves() {
+        let material = 0x5e77_e400;
+        let left = AtomicBool::new(false);
+        let setting = Setting::new(material);
+        std::thread::scope(|scope| {
+            let bind = scope.spawn(|| {
+                setters_done(material);
+                assert!(left.load(Ordering::SeqCst));
+            });
+            while WAITING.load(Ordering::SeqCst) == 0 && !bind.is_finished() {
+                std::thread::yield_now();
+            }
+            left.store(true, Ordering::SeqCst);
+            drop(setting);
+        });
+        assert_eq!(WAITING.load(Ordering::SeqCst), 0);
     }
 }

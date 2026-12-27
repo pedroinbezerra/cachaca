@@ -57,6 +57,14 @@ pub(crate) fn async_resident() -> bool {
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of new read-only textures")
 }
 
+/// The structure copies' own barriers left out with the layer's own engine
+/// (`crate::vendor::rtas_copy_barrier`, `VODKA_AUD_RTAS`, default on).
+#[inline]
+pub(crate) fn aud_rtas_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "VODKA_AUD_RTAS", "no extra barriers around ray-tracing structure copies on the own engine")
+}
+
 /// Refill spares in the background once a quarter of the arena is used.
 #[inline]
 pub(crate) fn upload_arena_ahead() -> bool {

@@ -1093,8 +1093,8 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
         return false;
     }
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
-    TAKEN_NOW[0].fetch_add(1, Relaxed);
-    TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+    diagnostico::soma(&TAKEN_NOW[0], 1);
+    diagnostico::soma(&TAKEN_NOW[1], len as u64);
     OWNED.fast.publish(&owned);
     EVER_TAKEN.store(true, Relaxed);
     true
@@ -1106,8 +1106,8 @@ pub(crate) fn untake(start: usize) -> bool {
     let mut owned = OWNED.write();
     let Some(end) = owned.remove_taken(start) else { return false };
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
-    TAKEN_NOW[0].fetch_sub(1, Relaxed);
-    TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
+    diagnostico::tira(&TAKEN_NOW[0], 1);
+    diagnostico::tira(&TAKEN_NOW[1], (end - start) as u64);
     OWNED.fast.publish(&owned);
     true
 }
@@ -1519,6 +1519,9 @@ fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
 /// One event at `from` with `bytes[from..to)` split at the borders of the
 /// reservations.
 fn count(from: usize, to: usize, event: Count, bytes: Count) {
+    if !diagnostico::ligado() {
+        return;
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
     while at < to {
@@ -1593,6 +1596,9 @@ pub(crate) fn describe(base: usize) -> String {
 /// and took `us`. The time goes to the reservation the range starts in.
 pub(crate) fn refreshed(from: usize, len: usize, us: u64) {
     count(from, from + len, Count::Refreshes, Count::Asked);
+    if !diagnostico::ligado() {
+        return;
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::RefreshUs as usize].fetch_add(us, Relaxed);
 }
@@ -1612,6 +1618,9 @@ pub(crate) fn why(from: usize, to: usize, why: Why) {
         Why::BySize => crate::finals::Reader::BySize,
         Why::Final => crate::finals::Reader::Once,
     });
+    if !diagnostico::ligado() {
+        return;
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
     while at < to {
@@ -1625,6 +1634,9 @@ pub(crate) fn why(from: usize, to: usize, why: Why) {
 /// A refresh that starts at `from` spent `us` asking which pages were
 /// written.
 pub(crate) fn asked(from: usize, us: u64) {
+    if !diagnostico::ligado() {
+        return;
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
 }
@@ -1702,6 +1714,9 @@ pub(crate) fn read_any(from: usize, len: usize) {
 /// its host copy after a submission, and `written` bytes of it put back.
 pub(crate) fn compared(from: usize, len: usize, written: usize) {
     count(from, from + len, Count::Compares, Count::Compared);
+    if !diagnostico::ligado() {
+        return;
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::WrittenBack as usize].fetch_add(written as u64, Relaxed);
 }
@@ -1723,13 +1738,16 @@ pub(crate) fn unbacked(from: usize, len: usize) {
 /// to `dst` was done on the card between host copies; counted where the
 /// side the GPU owns is (the destination if both are).
 pub(crate) fn on_card(dst: usize, src: usize, len: usize) {
+    if !diagnostico::ligado() {
+        return;
+    }
     let at = if owned(dst, len) { dst } else { src };
     count(at, at + len, Count::OnCard, Count::OnCardBytes);
 }
 
 /// A copy done in title memory writes `[to, to + len)`.
 pub(crate) fn into(to: usize, len: usize) {
-    if !touches_owned(to, len) {
+    if !diagnostico::ligado() || !touches_owned(to, len) {
         return;
     }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
@@ -1836,10 +1854,10 @@ static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u
 /// upscaler's level change in three runs.)
 #[cold]
 pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Location<'static>) {
-    STALE[0].fetch_add(1, Relaxed);
-    STALE[1].fetch_add(len as u64, Relaxed);
-    STALE[2].fetch_add(1, Relaxed);
-    STALE[3].fetch_add(len as u64, Relaxed);
+    diagnostico::soma(&STALE[0], 1);
+    diagnostico::soma(&STALE[1], len as u64);
+    diagnostico::soma(&STALE[2], 1);
+    diagnostico::soma(&STALE[3], len as u64);
     let nth = {
         let mut by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());
         match by.iter_mut().find(|e| std::ptr::eq(e.0, from)) {

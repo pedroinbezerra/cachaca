@@ -42,7 +42,7 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
-//! Size translators against the frame CPU pool and yield to streaming bursts.
+//! Size translators against the frame CPU pool and leave room for streaming bursts.
 
 use super::*;
 use std::collections::VecDeque;
@@ -398,7 +398,7 @@ impl Front {
         // Not deferring: translated here, at once, as without the deferral
         // ([`adapt`]). Not while this thread rewrites a global table: the
         // translation would wait for the rewrite it is inside.
-        if translate_inline(deferring(), REWRITING.get(), stream_pressure) {
+        if translate_inline(deferring(), REWRITING.get()) {
             recording.clone().run_guarded();
             return;
         }
@@ -409,7 +409,7 @@ impl Front {
             } else {
                 ready.queue.push_back(recording.clone());
             }
-            ready.idle != 0
+            ready.claim_wake(wake_once())
         };
         if wake {
             WORK.notify_one();
@@ -429,7 +429,7 @@ impl Front {
             give_back_to([std::mem::take(&mut self.words)], &WORDS);
             self.clear_refs();
             if cfg!(test) {
-                EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+                diagnostico::soma(&EMPTY_LISTS_ELIDED, 1);
             }
             return;
         }
@@ -555,11 +555,26 @@ fn give_back_to(mut streams: impl AsMut<[Vec<u64>]>, pool: &Mutex<Pool>) {
 struct ReadyQueue {
     queue: VecDeque<Arc<Recording>>,
     idle: usize,
+    /// Parked threads already sent a wake by [`Self::claim_wake`] and not yet
+    /// back. They look at the queue when they arrive: no second wake for them.
+    waking: usize,
 }
 
 impl ReadyQueue {
+    /// Whether the caller (holding [`READY`]) must send a wake for a new job.
+    /// An early or unrelated return only lowers `waking`, which costs at most
+    /// a spare wake; a job is never left without one.
+    fn claim_wake(&mut self, once: bool) -> bool {
+        if !once {
+            return self.idle != 0;
+        }
+        let wake = self.idle > self.waking;
+        self.waking += usize::from(wake);
+        wake
+    }
+
     const fn new() -> Self {
-        Self { queue: VecDeque::new(), idle: 0 }
+        Self { queue: VecDeque::new(), idle: 0, waking: 0 }
     }
 }
 
@@ -582,21 +597,10 @@ fn default_on_flag(asked: Option<&str>) -> bool {
     })
 }
 
-fn opt_in_flag(asked: Option<&str>) -> bool {
-    asked.map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Pressure {
     Calm = 0,
-    Active = 1,
-    Critical = 2,
     BoostOnly = 3,
 }
 
@@ -604,14 +608,14 @@ fn can_shed(logical: usize, physical: usize, background: usize) -> bool {
     background == 0 && (logical <= 12 || (1..=6).contains(&physical))
 }
 
-fn translate_inline(defer: bool, rewriting: bool, pressure: impl FnOnce() -> Pressure) -> bool {
-    !rewriting && (!defer || pressure() == Pressure::Critical)
+fn translate_inline(defer: bool, rewriting: bool) -> bool {
+    !rewriting && !defer
 }
 
 #[derive(Default)]
 #[repr(align(64))]
 struct StreamPressure {
-    // Oldest queue timestamp in ms, urgent flag and depth (saturated at 16).
+    // Oldest queue timestamp in ms and depth (saturated at 16).
     reads: AtomicU64,
     detiles: AtomicUsize,
     // Low two bits are Pressure. Upper bits hold the step-down deadline.
@@ -638,22 +642,9 @@ fn stream() -> Arc<StreamPressure> {
     STREAM.with(Arc::clone)
 }
 
-// Opt-in (default off): VIrage A/B on 6C/12T + 8 GB VRAM measured inline
-// shedding + worker capping retaining ~400 MB extra RT/Bind VRAM and costing
-// 3-4% city FPS, while default off delivers +7.15% fast-drive FPS and -41%
-// severe hitches from the rest of the #1896 fixes.
-fn legacy_stream_shed() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref()))
-}
-
 fn streaming_boost_cap() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_BOOST_CAP_STREAMING").ok().as_deref()))
-}
-
-fn stream_enabled() -> bool {
-    legacy_stream_shed() || streaming_boost_cap()
 }
 
 fn stream_ms(at: std::time::Instant) -> u64 {
@@ -662,54 +653,30 @@ fn stream_ms(at: std::time::Instant) -> u64 {
 }
 
 impl StreamPressure {
-    fn publish(&self, waiting: usize, oldest: u64, urgent: bool) {
+    fn publish(&self, waiting: usize, oldest: u64) {
         let reads = if waiting == 0 { 0 } else {
-            (oldest << 6) | (u64::from(urgent) << 5) | waiting.min(16) as u64
+            (oldest << 6) | waiting.min(16) as u64
         };
         self.reads.store(reads, Release);
     }
 
     // Re-evaluate on reads as well as writes: a staging stall ages even when
     // no worker is running, and an empty queue has no later event to clear it.
-    fn sample(&self, now: u64, legacy: bool, cap: bool) -> Pressure {
-        if !legacy && !cap {
+    fn sample(&self, now: u64, cap: bool) -> Pressure {
+        if !cap {
             return Pressure::Calm;
         }
         let mut old = self.state.load(Acquire);
         loop {
             let reads = self.reads.load(Acquire);
             let waiting = reads & 31;
-            let urgent = reads & 32 != 0;
             let age = if waiting != 0 { now.saturating_sub(reads >> 6) } else { 0 };
             let detiles = self.detiles.load(Acquire);
-            let critical = age >= 40 || waiting >= 16 || urgent && age >= 15 || detiles >= 24;
-            let active = waiting >= 4 || age >= 12 || detiles >= 8;
-            let quiet = waiting < 2 && age < 8 && detiles < 4;
             let deadline = old >> 2;
-            let (level, until) = if !legacy {
-                // Never enter Active/Critical on the priority-only path.
-                if age >= 15 || waiting >= 8 || detiles >= 12 {
-                    (Pressure::BoostOnly, 0)
-                } else if old != 0 && (deadline == 0 || now < deadline) {
-                    (Pressure::BoostOnly, if deadline == 0 { now + 50 } else { deadline })
-                } else {
-                    (Pressure::Calm, 0)
-                }
-            } else if critical {
-                (Pressure::Critical, 0)
-            } else if old & 3 == 2 && (age >= 15 || waiting >= 4 || detiles >= 4) {
-                (Pressure::Critical, 0)
-            } else if old & 3 == 2 && (deadline == 0 || now < deadline) {
-                (Pressure::Critical, if deadline == 0 { now + 200 } else { deadline })
-            } else if active || old != 0 && !quiet {
-                (Pressure::Active, 0)
-            } else if old != 0 {
-                let end = match (old & 3, deadline) {
-                    (2, t) => t + 150,
-                    (_, 0) => now + 150,
-                    (_, t) => t,
-                };
-                if now < end { (Pressure::Active, end) } else { (Pressure::Calm, 0) }
+            let (level, until) = if age >= 15 || waiting >= 8 || detiles >= 12 {
+                (Pressure::BoostOnly, 0)
+            } else if old != 0 && (deadline == 0 || now < deadline) {
+                (Pressure::BoostOnly, if deadline == 0 { now + 50 } else { deadline })
             } else {
                 (Pressure::Calm, 0)
             };
@@ -734,7 +701,7 @@ impl StreamPressure {
         if !can_shed(logical, physical, background) {
             return Pressure::Calm;
         }
-        self.sample(stream_ms(std::time::Instant::now()), legacy_stream_shed(), logical <= 12 && streaming_boost_cap())
+        self.sample(stream_ms(std::time::Instant::now()), logical <= 12 && streaming_boost_cap())
     }
 }
 
@@ -745,15 +712,13 @@ fn stream_pressure() -> Pressure {
 
 /// Called with the DirectStorage scheduler locked. Never acquire READY or
 /// initialize the device here. Keep the timestamp so queue age keeps advancing.
-/// Publication is shared, but the return value still controls only the
-/// legacy reader boost. DirectStorage owns its independent priority policy.
-pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instant>, urgent: bool) -> bool {
-    if stream_enabled() {
+/// DirectStorage owns its independent priority policy.
+pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instant>) {
+    if streaming_boost_cap() {
         let bus = stream();
-        bus.publish(waiting, oldest.map_or(0, stream_ms), urgent);
+        bus.publish(waiting, oldest.map_or(0, stream_ms));
         bus.pressure();
     }
-    legacy_stream_shed()
 }
 
 /// A zero-sized queue entry marker. Dequeue and queue destruction both
@@ -766,7 +731,7 @@ pub(crate) struct DetileQueued {
 impl DetileQueued {
     pub(crate) fn new() -> Self {
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 11 | 23) {
+        if streaming_boost_cap() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 11 | 23) {
             bus.pressure();
         }
         Self {
@@ -782,7 +747,7 @@ impl Drop for DetileQueued {
         let bus = &self.bus;
         #[cfg(not(test))]
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 12 | 24) {
+        if streaming_boost_cap() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 12 | 24) {
             bus.pressure();
         }
     }
@@ -899,7 +864,19 @@ impl PriorityMode {
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let asked = std::env::var("LARP_THIN_PRIORITY").ok();
+        // Under Proton above normal is nice 0: raising and restoring only cost
+        // wineserver calls. With our engine nothing is raised unless asked for
+        // (`VODKA_AUD_PRIORIDADE=0`: as before).
+        if asked.is_none()
+            && crate::motor::vulkan()
+            && std::env::var("VODKA_AUD_PRIORIDADE").map_or(true, |v| v.trim() != "0")
+        {
+            return PriorityMode::NormalUnthrottled;
+        }
+        PriorityMode::parse(asked.as_deref())
+    })
 }
 
 #[inline]
@@ -1166,38 +1143,22 @@ fn claim_excess(count: &AtomicUsize, limit: usize) -> bool {
     count.fetch_update(AcqRel, Acquire, |n| (n > limit).then(|| n - 1)).is_ok()
 }
 
-// One admission spans any number of handoffs. A pressure yield returns
-// the admission under READY so the next worker sees the reduced count.
+// One admission spans any number of handoffs.
 struct ActiveWorker {
     slot: usize,
-    counted: bool,
 }
 
 impl ActiveWorker {
     fn admit(slot: usize) -> Self {
         ACTIVE_WORKERS.fetch_add(1, AcqRel);
-        Self { slot, counted: true }
-    }
-
-    fn yield_excess(&mut self, limit: usize) -> bool {
-        if self.counted && claim_excess(&ACTIVE_WORKERS, limit) {
-            self.counted = false;
-            return true;
-        }
-        false
+        Self { slot }
     }
 }
 
 impl Drop for ActiveWorker {
     fn drop(&mut self) {
-        if self.counted {
-            ACTIVE_WORKERS.fetch_sub(1, Release);
-        }
+        ACTIVE_WORKERS.fetch_sub(1, Release);
     }
-}
-
-fn background_limit(n: usize, pressure: Pressure) -> usize {
-    if matches!(pressure, Pressure::Active | Pressure::Critical) { (n / 2).clamp(1, 3) } else { n }
 }
 
 fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
@@ -1205,7 +1166,6 @@ fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
         Pressure::Calm => n,
         // Small pools and explicit one-worker overrides still need one donor.
         Pressure::BoostOnly => (logical / 2).saturating_sub(2).max(2).min(n.saturating_sub(1).max(1)),
-        Pressure::Active | Pressure::Critical => (logical / 2).saturating_sub(1).clamp(1, n),
     }
 }
 
@@ -1546,7 +1506,7 @@ impl Recording {
 
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
-    fn run_inner(self: &Arc<Self>, worker: bool, mut active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
+    fn run_inner(self: &Arc<Self>, worker: bool, active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
         let slot = active.as_ref().map(|worker| worker.slot);
         let mode = priority_mode();
         let demand_prio = slot.is_some() && mode == PriorityMode::Demand;
@@ -1613,26 +1573,6 @@ impl Recording {
                         (next_chunk?, false, false)
                     } else {
                         completed += 1;
-                        // When a burst starts mid-recording, return excess
-                        // background work at a chunk boundary. Keep scheduled
-                        // set and never surrender a recording with a waiter.
-                        if let Some(active) = active.as_deref_mut()
-                            && legacy_stream_shed()
-                            && !wake && inner.has_pending() && !self.required.load(Acquire)
-                            && self.waiters.load(Acquire) == 0 && SUBMITTING.load(Acquire) == 0
-                        {
-                            let limit = background_limit(threads(), stream_pressure());
-                            if ACTIVE_WORKERS.load(Acquire) > limit
-                                && let Ok(mut ready) = READY.try_lock()
-                                && active.yield_excess(limit)
-                            {
-                                if let Some(t) = inner.trace_mut() {
-                                    t.queued = Some(std::time::Instant::now());
-                                }
-                                ready.queue.push_back(self.clone());
-                                return None;
-                            }
-                        }
                         if worker
                             && SUBMITTING.load(Acquire) != 0
                             && completed.is_multiple_of(WORKER_QUANTUM)
@@ -1710,11 +1650,9 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let slowed = crate::alternar::translation_begins();
             let timed = crate::dentro::time(crate::dentro::T::Translate);
             let (calls, closed) = translate(back, &chunk, self);
             drop(timed);
-            crate::alternar::translated(slowed);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -1845,11 +1783,7 @@ fn start() {
                     let mut tried_restore = false;
                     loop {
                         let submitting = SUBMITTING.load(Acquire) != 0;
-                        let capped = legacy_stream_shed() && !ready.queue.is_empty() && !submitting
-                            && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
-                        if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
-                            // Admissions are serialized by READY. Count calm work too so a
-                            // pressure transition sees already-running background slices.
+                        if let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
                             break (r, ActiveWorker::admit(slot));
                         }
                         // Only a worker about to park must restore unconditionally.
@@ -1862,14 +1796,9 @@ fn start() {
                             continue;
                         }
                         ready.idle += 1;
-                        ready = if capped {
-                            // Hysteresis can expire without another producer event.
-                            WORK.wait_timeout(ready, std::time::Duration::from_millis(20))
-                                .unwrap_or_else(|e| e.into_inner()).0
-                        } else {
-                            WORK.wait(ready).unwrap_or_else(|e| e.into_inner())
-                        };
+                        ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                         ready.idle -= 1;
+                        ready.waking = ready.waking.saturating_sub(1);
                     }
                 };
                 loop {
@@ -1944,6 +1873,18 @@ pub(crate) fn for_external(this: This) -> This {
     let Some(recording) = recording else { return std::ptr::null() };
     recording.wait(false);
     recording.back()
+}
+
+fn wake_once() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("VODKA_AUD_AVISO").ok().as_deref()))
+}
+
+/// `VODKA_AUD_ROUBO`: a submission with a job of its own still queued waits
+/// briefly for an idle worker to take it, then takes it itself.
+fn steal_starved() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("VODKA_AUD_ROUBO").ok().as_deref()))
 }
 
 fn largest_first() -> bool {
@@ -2128,8 +2069,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
 fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> Vec<This> {
     let mut prefix = Prefix::default();
     let mut send_us = 0;
-    let thin_t0 = std::time::Instant::now();
+    let began = diagnostico::Relogio::agora();
     let threshold = trace_us();
+    // The trace compares it with the recordings' own times.
+    let thin_t0 = (threshold != 0).then(std::time::Instant::now);
     let prioritize = early_priority();
     let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
@@ -2177,7 +2120,7 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             slots.push(Some(recording));
         }
     }
-    let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
+    let closed_us = thin_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
     let incomplete = pending.len();
     if !pending.is_empty() {
         // Immediately elevate any worker already translating an in-flight
@@ -2203,6 +2146,10 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
+        // A job of this batch was left in the queue for an idle worker; and
+        // that worker did not take it in a short wait.
+        let mut left_queued = false;
+        let mut starved = false;
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
@@ -2214,7 +2161,7 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             if send.is_some() && prefix.advance(&slots, &mut out, true) {
                 let flush = send.take().unwrap();
                 if prefix.written != 0 {
-                    let start = std::time::Instant::now();
+                    let start = diagnostico::Relogio::agora();
                     flush(&out[..prefix.written]);
                     send_us = start.elapsed().as_micros() as u64;
                 }
@@ -2229,11 +2176,17 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
                     // Retry after a completion if workers are still waking.
                     // With no queued work, only a timed-out wait needs a rescan.
                     check_ready = smallest && !ready.queue.is_empty();
-                    claim_pending(
-                        &mut ready.queue, &pending, smallest,
-                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
-                    )
+                    let workers = LIVE_WORKERS.load(Acquire);
+                    let active = if starved { workers } else { ACTIVE_WORKERS.load(Acquire) };
+                    let claimed = claim_pending(&mut ready.queue, &pending, smallest, active, workers);
+                    left_queued = claimed.is_none()
+                        && check_ready
+                        && !starved
+                        && steal_starved()
+                        && pending.iter().any(|p| ready.queue.iter().any(|r| Arc::ptr_eq(r, p)));
+                    claimed
                 };
+                starved = false;
                 if let Some(rec) = claimed {
                     check_ready = true;
                     run_inline(rec);
@@ -2252,9 +2205,13 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             let inner = held(&target.inner);
             if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                // The system rounds a timeout up to whole milliseconds: 1 is
+                // the shortest sleep there is, and nothing spins.
+                let limit = if left_queued { 1 } else { 5 };
+                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(limit));
                 if !notified {
                     check_ready = true;
+                    starved = left_queued;
                 }
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
@@ -2264,14 +2221,12 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         }
     }
     drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        trace::last_done(&slots, thin_t0)
-    } else {
-        None
-    };
+    let last_done = thin_t0
+        .filter(|t| t.elapsed().as_micros() >= u128::from(threshold))
+        .and_then(|t| Some((trace::last_done(&slots, t)?, t)));
     prefix.advance(&slots, &mut out, false);
     out.truncate(prefix.written);
-    let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
+    let total_us = (began.elapsed().as_micros() as u64).saturating_sub(send_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
@@ -2280,8 +2235,8 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
             "deferred lists: submission time on the calling thread"
         );
-        if let Some(t) = last_done {
-            t.report(thin_t0);
+        if let Some((t, submit)) = last_done {
+            t.report(submit);
         }
     }
     out
@@ -2598,6 +2553,12 @@ fn at_or<T>(w: &[u64], from: usize) -> *const T {
 const RECORD: usize = size_of::<crate::descriptor::RtvRecord>().div_ceil(8);
 fn record(handle: u64) -> [u64; RECORD] {
     let mut words = [0u64; RECORD];
+    record_into(handle, &mut words);
+    words
+}
+/// [`record`] into `words`, `RECORD` of them and already zero.
+fn record_into(handle: u64, words: &mut [u64]) {
+    debug_assert!(words.len() >= RECORD);
     if handle != 0 {
         // SAFETY: a view slot the title passes (larger than a record).
         unsafe {
@@ -2608,7 +2569,6 @@ fn record(handle: u64) -> [u64; RECORD] {
             )
         };
     }
-    words
 }
 
 // ---------------------------------------------------------------------------
@@ -2863,9 +2823,9 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
         // of views 128 bytes apart.
         let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
         present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
+        record_into(handle, &mut records[i * RECORD..(i + 1) * RECORD]);
     }
-    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
+    record_into(depth, &mut records[count * RECORD..(count + 1) * RECORD]);
     let records = &records[..(count + 1) * RECORD];
     front(this).put_with(
         TARGETS,
@@ -3570,52 +3530,6 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn pressure_ages_without_new_reads_and_steps_down_only_after_quiet_intervals() {
-        use Pressure::*;
-        let bus = StreamPressure::default();
-        let sample = |now| bus.sample(now, true, false);
-        assert_eq!(sample(0), Calm);
-        bus.publish(1, 10, false);
-        assert_eq!(sample(21), Calm);
-        assert_eq!(sample(22), Active);
-        assert_eq!(sample(50), Critical);
-        bus.publish(0, 0, false);
-        assert_eq!(sample(51), Critical);
-        assert_eq!(sample(250), Critical);
-        bus.publish(4, 250, false);
-        assert_eq!(sample(250), Critical);
-        bus.publish(0, 0, false);
-        assert_eq!(sample(251), Critical);
-        assert_eq!(sample(450), Critical);
-        assert_eq!(sample(451), Active);
-        assert_eq!(sample(600), Active);
-        assert_eq!(sample(601), Calm);
-        bus.publish(1, 700, true);
-        assert_eq!(sample(700), Calm);
-        assert_eq!(sample(711), Calm);
-        assert_eq!(sample(712), Active);
-        assert_eq!(sample(715), Critical);
-        assert_eq!(bus.sample(716, false, false), Calm);
-    }
-
-    #[test]
-    fn active_pressure_can_expire_under_light_continuous_streaming() {
-        use Pressure::*;
-        let bus = StreamPressure::default();
-        bus.publish(4, 0, false);
-        assert_eq!(bus.sample(0, true, false), Active);
-        bus.detiles.store(3, Release);
-        for now in 1..=151 {
-            bus.publish(1, now, true);
-            assert_eq!(bus.sample(now, true, false), if now < 151 { Active } else { Calm });
-        }
-        bus.publish(16, 0, true);
-        bus.detiles.store(24, Release);
-        assert_eq!(bus.sample(200, false, false), Calm);
-        assert_eq!(bus.state.load(Acquire), 0);
-    }
-
-    #[test]
     fn runtime_rollbacks_default_on_and_honor_the_process_environment() {
         for (key, actual) in [
             ("LARP_THIN_BOOST_CAP_STREAMING", streaming_boost_cap()),
@@ -3630,17 +3544,15 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn streaming_cap_reserves_a_donor_without_shedding_or_parking() {
+    fn streaming_cap_reserves_a_donor() {
         use Pressure::*;
         for (waiting, age, detiles) in [(1, 15, 0), (8, 0, 0), (0, 0, 12), (16, 40, 24)] {
             let bus = StreamPressure::default();
-            bus.publish(waiting, 0, true);
+            bus.publish(waiting, 0);
             bus.detiles.store(detiles, Release);
-            assert_eq!(bus.sample(age, false, false), Calm);
-            let level = bus.sample(age, false, true);
+            assert_eq!(bus.sample(age, false), Calm);
+            let level = bus.sample(age, true);
             assert_eq!(level, BoostOnly);
-            assert!(!translate_inline(true, false, || level));
-            assert_eq!(background_limit(6, level), 6);
             assert_eq!(boost_cap(12, 6, level), 4);
             assert_eq!(boost_cap(6, 2, level), 1);
             assert_eq!(boost_cap(12, 1, level), 1);
@@ -3651,99 +3563,32 @@ mod scheduler_tests {
             assert!(!reserve_boost(&count, 3, || unreachable!()));
             assert!(reserve_boost(&count, 4, || true));
             assert!(!reserve_boost(&count, 4, || unreachable!()));
-            bus.publish(0, 0, false);
+            bus.publish(0, 0);
             bus.detiles.store(0, Release);
-            assert_eq!(bus.sample(50, false, true), BoostOnly);
-            assert_eq!(bus.sample(99, false, true), BoostOnly);
-            assert_eq!(bus.sample(100, false, true), Calm);
+            assert_eq!(bus.sample(50, true), BoostOnly);
+            assert_eq!(bus.sample(99, true), BoostOnly);
+            assert_eq!(bus.sample(100, true), Calm);
         }
         let bus = StreamPressure::default();
-        bus.publish(7, 0, true);
+        bus.publish(7, 0);
         bus.detiles.store(11, Release);
-        assert_eq!(bus.sample(14, false, true), Calm);
-        for cap in [false, true] {
-            let legacy = bus.sample(40, true, cap);
-            assert_eq!(legacy, Critical);
-            assert!(translate_inline(true, false, || legacy));
-            assert_eq!(background_limit(6, legacy), 3);
-            assert_eq!(boost_cap(12, 6, legacy), 5);
-        }
-    }
-
-    #[test]
-    fn read_publication_does_not_opt_in_the_legacy_reader_boost() {
-        for asked in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
-            assert!(!opt_in_flag(asked));
-        }
-        for asked in ["1", "on", "ON", "true", "TRUE", "yes", " YES "] {
-            assert!(opt_in_flag(Some(asked)));
-        }
-        let enabled = opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref());
-        assert_eq!(update_dstorage_pressure(16, Some(std::time::Instant::now()), true), enabled);
-        let bus = stream();
-        assert_eq!(bus.reads.load(Acquire) != 0, stream_enabled());
-        if !stream_enabled() {
-            assert_eq!(stream_pressure(), Pressure::Calm);
-        }
-        update_dstorage_pressure(0, None, false);
+        assert_eq!(bus.sample(14, true), Calm);
+        assert!(!translate_inline(true, false));
+        assert!(!translate_inline(true, true));
+        assert!(translate_inline(false, false));
     }
 
     #[test]
     fn detile_markers_balance_on_another_thread_without_sharing_test_pressure() {
         let bus = stream();
         let markers: Vec<_> = (0..8).map(|_| DetileQueued::new()).collect();
-        assert_eq!(bus.detiles.load(Acquire), if stream_enabled() { 8 } else { 0 });
+        assert_eq!(bus.detiles.load(Acquire), if streaming_boost_cap() { 8 } else { 0 });
         std::thread::spawn(move || {
             assert_eq!(stream().detiles.load(Acquire), 0);
             drop(markers);
             assert_eq!(stream().detiles.load(Acquire), 0);
         }).join().unwrap();
         assert_eq!(bus.detiles.load(Acquire), 0);
-    }
-
-    #[test]
-    fn pressure_sources_combine_and_large_or_hybrid_cpus_never_shed() {
-        use Pressure::*;
-        for shed in [true, false] {
-            let bus = StreamPressure::default();
-            let active = if shed { Active } else { Calm };
-            let severe = if shed { Critical } else { Calm };
-            bus.publish(4, 1, false);
-            assert_eq!(bus.sample(1, shed, false), active);
-            bus.publish(16, 1, false);
-            assert_eq!(bus.sample(1, shed, false), severe);
-            let bus = StreamPressure::default();
-            bus.detiles.store(8, Release);
-            assert_eq!(bus.sample(1, shed, false), active);
-            bus.detiles.store(24, Release);
-            assert_eq!(bus.sample(2, shed, false), severe);
-            bus.publish(0, 0, false);
-            assert_eq!(bus.sample(500, shed, false), severe);
-            assert!(!translate_inline(true, true, || unreachable!()));
-            assert_eq!(translate_inline(true, false, || severe), shed);
-            assert!(!translate_inline(true, false, || Calm));
-            assert!(translate_inline(false, false, || unreachable!()));
-        }
-    }
-
-    #[test]
-    fn pressure_keeps_the_calm_pool_and_limits_boosts_during_bursts() {
-        let count = AtomicUsize::new(0);
-        for (logical, n) in [(6, 2), (8, 3), (12, 6), (16, 8)] {
-            assert_eq!(background_limit(n, Pressure::Calm), n);
-            assert_eq!(boost_cap(logical, n, Pressure::Calm), n);
-            assert_eq!(background_limit(n, Pressure::Active), (n / 2).clamp(1, 3));
-            let cap = boost_cap(logical, n, Pressure::Active);
-            assert!(cap <= logical - 2);
-            assert!(!reserve_boost(&count, cap, || false));
-            for _ in 0..cap - 1 {
-                assert!(reserve_boost(&count, cap - 1, || true));
-            }
-            assert!(!reserve_boost(&count, cap - 1, || unreachable!()));
-            assert!(reserve_boost(&count, cap, || true));
-            assert!(!reserve_boost(&count, cap, || unreachable!()));
-            count.store(0, Release);
-        }
     }
 
     #[test]
@@ -3815,7 +3660,7 @@ mod scheduler_tests {
             for r in expected {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
-            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
+            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3, waking: 0 });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
@@ -3862,7 +3707,7 @@ mod scheduler_tests {
             let mut pending = jobs.clone();
             pending.push(jobs[0].clone());
             let other = job(false);
-            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n });
+            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n, waking: 0 });
             held(&queue).queue.push_front(other.clone());
             let (first, wake) = promote_pending(&mut pending, &queue, true, true);
             assert!(first.is_none());
@@ -3920,6 +3765,7 @@ mod scheduler_tests {
             let queue = Mutex::new(ReadyQueue {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
+                waking: 0,
             });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             let first = first.unwrap();
@@ -3953,7 +3799,7 @@ mod scheduler_tests {
                     let mut pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
                     let mut expected = VecDeque::from(jobs[8..].to_vec());
                     expected.rotate_left(random() % 60);
-                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle });
+                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle, waking: 0 });
                     let mut sorted = pending.clone();
                     sorted.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
                     let mut hits = VecDeque::new();
@@ -3975,7 +3821,7 @@ mod scheduler_tests {
     #[test]
     fn racing_promotions_and_worker_claim_each_entry_once() {
         let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
-        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
+        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1, waking: 0 });
         let gate = std::sync::Barrier::new(3);
         let mut claims = std::thread::scope(|scope| {
             let submit = || {
@@ -3995,6 +3841,21 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn one_wake_per_parked_worker() {
+        let mut ready = ReadyQueue { queue: VecDeque::new(), idle: 2, waking: 0 };
+        assert!(ready.claim_wake(true));
+        assert!(ready.claim_wake(true));
+        assert!(!ready.claim_wake(true), "both parked workers are already on the way");
+        assert!(ready.claim_wake(false));
+        // One arrives and parks again: it can be woken once more.
+        ready.waking -= 1;
+        assert!(ready.claim_wake(true));
+        ready.idle = 0;
+        ready.waking = 0;
+        assert!(!ready.claim_wake(true));
+    }
+
+    #[test]
     fn promotion_caps_wake_count_to_idle_workers_and_prefers_word_volume() {
         let [tiny_one_chunk, heavy_one_chunk, multi_chunk] = std::array::from_fn(|_| job(true));
         tiny_one_chunk.handed.store(1, Release);
@@ -4009,6 +3870,7 @@ mod scheduler_tests {
         let queue = Mutex::new(ReadyQueue {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
+            waking: 0,
         });
         let (first, wake) = promote_pending(&mut pending, &queue, true, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));

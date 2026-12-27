@@ -87,8 +87,12 @@ pub struct Trocas {
 /// As de um buffer ficam em ordem de endereço.
 fn ultimas(v: &[(vk::Buffer, vk::SparseMemoryBind)]) -> Vec<(vk::Buffer, vk::SparseMemoryBind)> {
     use ash::vk::Handle;
+    if v.len() < 2 {
+        return v.to_vec();
+    }
     let mut i: Vec<_> = (0..v.len()).collect();
-    i.sort_by_key(|&i| (v[i].0.as_raw(), v[i].1.resource_offset));
+    // O próprio índice desempata: a mesma ordem de uma ordenação estável.
+    i.sort_unstable_by_key(|&i| (v[i].0.as_raw(), v[i].1.resource_offset, i));
     let fim = |b: &vk::SparseMemoryBind| b.resource_offset + b.size;
     // O caso comum: nada se cruza.
     let (mut b, mut ate, mut cruza) = (vk::Buffer::null(), 0, false);
@@ -128,6 +132,9 @@ fn ultimas(v: &[(vk::Buffer, vk::SparseMemoryBind)]) -> Vec<(vk::Buffer, vk::Spa
 }
 /// O mesmo para imagens, em que as trocas de um lugar são sempre iguais em forma.
 fn ultimas_por<T: Copy, C: std::hash::Hash + Eq>(v: &[T], chave: impl Fn(&T) -> C) -> Vec<T> {
+    if v.len() < 2 {
+        return v.to_vec();
+    }
     let mut vistas = std::collections::HashSet::with_capacity(v.len());
     let mut r: Vec<T> = v.iter().rev().filter(|x| vistas.insert(chave(x))).copied().collect();
     r.reverse();

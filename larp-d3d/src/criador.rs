@@ -80,6 +80,11 @@ pub fn cerca(c: &ID3D12Fence) -> &CercaCom {
     &dentro::<_, ID3D12Fence1, cerca::CercaDoJogo>(c).dentro
 }
 
+/// Trata a placa como uma com só `bytes` de memória (0: a que ela tem). Antes de criar o dispositivo.
+pub fn limita(bytes: u64) {
+    larp_vk::memoria::LIMITE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// O que a nossa camada tem de memória, para o registro.
 pub fn conta_de_memoria() -> String {
     let m = &placa().memoria;

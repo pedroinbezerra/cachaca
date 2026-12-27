@@ -3,8 +3,8 @@
 //! object's +0x10) are the PS5 handler's; the encodings are the pad's own.
 //! Ported from lobomfz/VIctory-xmem#273 (`pad_effects.rs`, `dualsense.rs`).
 
-/// PS5-style adaptive trigger effect intensity (`LARP_DS_TRIGGER_STRENGTH` and
-/// live F10 setting): scales resistance and vibration amplitude while keeping
+/// PS5-style adaptive trigger effect intensity (`LARP_DS_TRIGGER_STRENGTH`):
+/// scales resistance and vibration amplitude while keeping
 /// active zones non-zero on `Weak`/`Medium` and cleanly releasing on `Off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -34,15 +34,6 @@ impl Intensity {
             return Self::Medium;
         }
         Self::Strong
-    }
-
-    pub(super) fn from_raw(raw: u8) -> Self {
-        match raw {
-            1 => Self::Medium,
-            2 => Self::Weak,
-            3 => Self::Off,
-            _ => Self::Strong,
-        }
     }
 
     fn scale_strength(self, strength: u8) -> u8 {

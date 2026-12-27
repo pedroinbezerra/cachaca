@@ -841,7 +841,7 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 #[cfg(windows)]
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 #[cfg(windows)]
-const ZERO_THUNK_SIZE: usize = 128;
+const ZERO_THUNK_SIZE: usize = 192;
 #[cfg(windows)]
 const THUNK_STATS_PAGE_OFFSET: usize = 4096;
 #[cfg(windows)]
@@ -1043,6 +1043,77 @@ fn build_zero_loop_thunk(
     code
 }
 
+/// The thunk of `limit` that stores 16 bytes at a time: the same bytes
+/// zeroed, `rax` and the flags of the last `cmp` as [`build_zero_loop_thunk`]
+/// leaves them, in half the stores. `xmm0` is kept in 40 bytes it takes of
+/// the stack (the title's convention has nothing below `rsp`), with `lea`,
+/// which leaves the flags. It has no unwind record: a store that faults is
+/// taken by the vectored handlers, which run it again, and nothing of the
+/// title's catches a fault of its zeroing loop. An address not on a line is
+/// rounded down in a second register, as `clzero` does, in place of an
+/// illegal instruction and a trap for each line.
+#[cfg(windows)]
+fn build_wide_zero_loop_thunk(limit: u8, thunk_offset: usize, stats_page_offset: Option<usize>) -> Vec<u8> {
+    debug_assert!(limit != 0 && limit != 4 && limit < 16);
+    let cmp = [0x48u8 | ((limit >> 3) << 2), 0x39, 0xC0 | ((limit & 7) << 3)];
+    // `rcx`, or `rdx` when `rcx` holds the limit.
+    let scratch: u8 = if limit == 1 { 2 } else { 1 };
+    let mut code = Vec::with_capacity(144);
+    // lea rsp, [rsp-0x28]; movups [rsp], xmm0; xorps xmm0, xmm0
+    code.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0xD8, 0x0F, 0x11, 0x04, 0x24, 0x0F, 0x57, 0xC0]);
+    // test al, 0x3f; jnz .unaligned
+    code.extend_from_slice(&[0xA8, 0x3F, 0x75, 0x00]);
+    let jnz_disp_at = code.len() - 1;
+    // movups xmm0, [rsp]; lea rsp, [rsp+0x28]; ret
+    let leave = [0x0F, 0x10, 0x04, 0x24, 0x48, 0x8D, 0x64, 0x24, 0x28, 0xC3];
+    let close = |code: &mut Vec<u8>, start: usize| {
+        code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]);
+        code.extend_from_slice(&cmp);
+        let rel = (start as isize) - ((code.len() as isize) + 2);
+        code.extend_from_slice(&[0x72, rel as i8 as u8]);
+    };
+
+    if let Some(stats_off) = stats_page_offset {
+        emit_lock_inc_rip(&mut code, thunk_offset, stats_off + THUNK_ALIGNED_HITS_OFFSET);
+    }
+    let aligned_start = code.len();
+    // movaps [rax + 0, 16, 32, 48], xmm0
+    code.extend_from_slice(&[0x0F, 0x29, 0x00]);
+    for off in [16u8, 32, 48] {
+        code.extend_from_slice(&[0x0F, 0x29, 0x40, off]);
+    }
+    close(&mut code, aligned_start);
+    code.extend_from_slice(&leave);
+
+    let jnz_rel = (code.len() as isize) - ((jnz_disp_at as isize) + 1);
+    code[jnz_disp_at] = jnz_rel as i8 as u8;
+    if let Some(stats_off) = stats_page_offset {
+        emit_lock_inc_rip(&mut code, thunk_offset, stats_off + THUNK_UNALIGNED_FALLBACKS_OFFSET);
+    }
+    // mov [rsp+0x10], scratch
+    code.extend_from_slice(&[0x48, 0x89, 0x44 | (scratch << 3), 0x24, 0x10]);
+    let unaligned_start = code.len();
+    // mov scratch, rax; and scratch, -64
+    code.extend_from_slice(&[0x48, 0x89, 0xC0 | scratch, 0x48, 0x83, 0xE0 | scratch, 0xC0]);
+    code.extend_from_slice(&[0x0F, 0x29, scratch]);
+    for off in [16u8, 32, 48] {
+        code.extend_from_slice(&[0x0F, 0x29, 0x40 | scratch, off]);
+    }
+    close(&mut code, unaligned_start);
+    // mov scratch, [rsp+0x10]
+    code.extend_from_slice(&[0x48, 0x8B, 0x44 | (scratch << 3), 0x24, 0x10]);
+    code.extend_from_slice(&leave);
+
+    debug_assert!(code.len() <= ZERO_THUNK_SIZE);
+    code
+}
+
+/// `VODKA_AUD_13_2` (on unless "0"): the thunks of 16-byte stores.
+#[cfg(windows)]
+fn wide_zero_thunks() -> bool {
+    std::env::var_os("VODKA_AUD_13_2").is_none_or(|v| v != "0")
+}
+
 #[cfg(windows)]
 fn emit_zero_thunks(block: *mut u8, with_stats: bool) -> anyhow::Result<usize> {
     let stats_off = with_stats.then_some(THUNK_STATS_PAGE_OFFSET);
@@ -1052,12 +1123,14 @@ fn emit_zero_thunks(block: *mut u8, with_stats: bool) -> anyhow::Result<usize> {
             std::ptr::write_bytes(block.add(THUNK_STATS_PAGE_OFFSET), 0, 4096);
         }
     }
+    // Once at load, so read here and not kept.
+    let build = if wide_zero_thunks() { build_wide_zero_loop_thunk } else { build_zero_loop_thunk };
     for reg in 1..16u8 {
         if reg == 4 {
             continue;
         }
         let thunk_offset = usize::from(reg) * ZERO_THUNK_SIZE;
-        let code = build_zero_loop_thunk(reg, thunk_offset, stats_off);
+        let code = build(reg, thunk_offset, stats_off);
         unsafe {
             std::ptr::copy_nonoverlapping(code.as_ptr(), block.add(thunk_offset), code.len());
         }
@@ -1077,8 +1150,12 @@ fn emit_zero_thunks(block: *mut u8, with_stats: bool) -> anyhow::Result<usize> {
 fn find_zero_loops(code: &[u8], at: usize) -> Vec<(usize, usize, u8)> {
     let mut sites = Vec::new();
     let mut i = 0;
-    while i + 12 <= code.len() {
-        if code[i] == 0x0F && code[i + 1] == 0x01 && code[i + 2] == 0xFC {
+    while let Some(next) = crate::find_byte(code, i, 0x0F) {
+        i = next;
+        if i + 12 > code.len() {
+            break;
+        }
+        if code[i + 1] == 0x01 && code[i + 2] == 0xFC {
             if i > 0 && code[i - 1] == 0x67 {
                 i += 3;
                 continue;
@@ -1360,7 +1437,7 @@ mod clzero_patch_tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn forced_unaligned_thunk_clzero_emulates_through_emulate_on_any_cpu() {
+    fn wide_zero_thunk_rounds_an_unaligned_address_down_and_keeps_registers() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
         };
@@ -1369,6 +1446,54 @@ mod clzero_patch_tests {
         } as *mut u8;
         assert!(!page.is_null());
         let base = emit_zero_thunks(page, false).unwrap();
+        #[repr(C, align(64))]
+        struct AlignedBuf([u8; 64 * 6]);
+        // Limit in rdx (scratch rcx) and in rcx (scratch rdx).
+        for reg in [1usize, 2] {
+            let mut buf = AlignedBuf([0x5A; 64 * 6]);
+            let start = buf.0.as_mut_ptr().wrapping_add(64 + 7) as u64;
+            let limit = buf.0.as_mut_ptr().wrapping_add(64 * 3 + 7) as u64;
+            let (mut rcx, mut rdx) = if reg == 1 { (limit, 0x77) } else { (0x77, limit) };
+            let was = (rcx, rdx);
+            let end: u64;
+            let kept: u64;
+            unsafe {
+                std::arch::asm!(
+                    "movq xmm0, r8",
+                    "call {thunk}",
+                    "movq r8, xmm0",
+                    thunk = in(reg) base + reg * ZERO_THUNK_SIZE,
+                    inout("rax") start => end,
+                    inout("rcx") rcx,
+                    inout("rdx") rdx,
+                    inout("r8") 0x1234_5678_9ABC_DEF0u64 => kept,
+                    out("xmm0") _,
+                );
+            }
+            assert_eq!((end, rcx, rdx, kept), (limit, was.0, was.1, 0x1234_5678_9ABC_DEF0));
+            assert!(buf.0[..64].iter().all(|&b| b == 0x5A));
+            assert!(buf.0[64..64 * 3].iter().all(|&b| b == 0));
+            assert!(buf.0[64 * 3..].iter().all(|&b| b == 0x5A));
+        }
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn forced_unaligned_thunk_clzero_emulates_through_emulate_on_any_cpu() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        };
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!page.is_null());
+        let base = page as usize;
+        for reg in [2u8, 9, 12, 15] {
+            let at = usize::from(reg) * ZERO_THUNK_SIZE;
+            let code = build_zero_loop_thunk(reg, at, None);
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(at), code.len()) };
+        }
 
         #[repr(C, align(64))]
         struct AlignedBuf([u8; 64 * 6]);

@@ -943,7 +943,7 @@ impl FeedTimer {
 }
 
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    diagnostico::soma(&COUNTS[at], n);
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -953,8 +953,8 @@ static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// [`Staging`]'s note of an upload buffer made.
 fn uploads_made(arena: bool, bytes: u64) {
     let i = usize::from(!arena);
-    MADE[i].fetch_add(1, Ordering::Relaxed);
-    MADE[2 + i].fetch_add(bytes, Ordering::Relaxed);
+    diagnostico::soma(&MADE[i], 1);
+    diagnostico::soma(&MADE[2 + i], bytes);
 }
 
 /// Copies `len` bytes of title memory at `src` into `dst` (upload memory
@@ -2031,7 +2031,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 ..
             } = &mut *guard;
             if !queued.is_empty() {
-                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
+                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena, n| staging.taken_many(arena, number, n));
                 feed_queued.append(queued);
                 if queued.capacity() > 4096 {
                     queued.shrink_to(4096);
@@ -2103,10 +2103,6 @@ fn outside_lock() -> bool {
 
 /// The queue's generation: moved on by each submission that takes the queue.
 static GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Writers still taking bytes, by the parity of their generation.
-static WRITING: [std::sync::atomic::AtomicUsize; 2] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
-
 fn next_generation() -> usize {
     GENERATION.fetch_add(1, Ordering::Relaxed) & 1
 }
@@ -2152,10 +2148,7 @@ impl WriterWaiters {
 fn writers_done(generation: usize) {
     let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
     let mut spins = 0u32;
-    let busy = || {
-        WRITING[generation].load(Ordering::Acquire) != 0
-            || active_shards.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
-    };
+    let busy = || active_shards.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0);
     let mut since = None;
     while busy() {
         spins += 1;
@@ -2167,8 +2160,9 @@ fn writers_done(generation: usize) {
         } else {
             // Block so a lower-priority writer can finish (#266). Recheck
             // all active shards once the selected counter drains.
-            if let Some(writing) = std::iter::once(&WRITING[generation])
-                .chain(active_shards.iter().map(|w| &w.0[generation]))
+            if let Some(writing) = active_shards
+                .iter()
+                .map(|w| &w.0[generation])
                 .find(|w| w.load(Ordering::Acquire) != 0)
             {
                 WRITER_WAITERS.wait(writing);
@@ -3629,17 +3623,17 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
+/// Invokes `on_taken(arena, cuts)` for each entry of `queued`, `cuts` being
+/// the original staging cuts it stands for ([`Queued::pieces`], coalesced).
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
+    mut on_taken: impl FnMut(Option<usize>, u32),
 ) {
     for q in queued {
         let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
+        if pieces != 0 {
+            on_taken(arena, pieces);
         }
     }
 }
@@ -3678,7 +3672,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, n| guard.staging.taken_many(arena, number, n));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
@@ -4860,13 +4854,13 @@ mod tests {
         take_queued_pieces(
             &queued,
             |e| (e.arena, e.pieces),
-            |arena| match arena {
+            |arena, n| match arena {
                 Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
+                    assert!(waiting[i] >= n, "Staging::taken underflow on arena {i}");
+                    waiting[i] -= n;
+                    taken_per_arena[i] += n;
                 }
-                None => taken_none += 1,
+                None => taken_none += n,
             },
         );
         assert_eq!(waiting, [0, 0]);

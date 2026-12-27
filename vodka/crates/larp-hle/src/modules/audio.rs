@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, Weak};
 use std::time::{Duration, Instant};
 
 use super::xasync::E_INVALIDARG;
@@ -80,6 +80,24 @@ struct Input {
     range: Range<usize>,
 }
 
+/// Where a voice's input was found last: good while the heap's blocks are the
+/// same ([`HEAP_GENERATION`]). Weak, so a freed block is not held by a voice.
+struct Found {
+    generation: u64,
+    apu: u32,
+    len: usize,
+    offset: usize,
+    block: Weak<Block>,
+}
+
+/// Moved on, under the heap's write lock, by every block added or removed.
+static HEAP_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// `VODKA_AUD_<item>=0` turns that item off.
+fn audit_on(on: &OnceLock<bool>, name: &str) -> bool {
+    *on.get_or_init(|| std::env::var(name).as_deref() != Ok("0"))
+}
+
 impl Input {
     /// The title must leave the packets unchanged while the input is valid.
     unsafe fn pin(apu: u32, len: usize) -> Option<Self> {
@@ -93,6 +111,41 @@ impl Input {
         let range = start..start + len;
         lock(&block.inputs).push(range.clone());
         Some(Self { block, range })
+    }
+
+    /// [`Input::pin`], without the heap's lock and search for the input the
+    /// voice read last (every frame of a buffer asks for the same one).
+    ///
+    /// # Safety
+    /// As [`Input::pin`].
+    unsafe fn pin_again(last: &mut Option<Found>, apu: u32, len: usize) -> Option<Self> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !audit_on(&ON, "VODKA_AUD_10_10") {
+            // SAFETY: the caller's.
+            return unsafe { Self::pin(apu, len) };
+        }
+        if let Some(f) = last
+            && f.apu == apu
+            && f.len == len
+            && f.generation == HEAP_GENERATION.load(Ordering::Acquire)
+            && let Some(block) = f.block.upgrade()
+        {
+            let start = block.host + f.offset;
+            let range = start..start + len;
+            lock(&block.inputs).push(range.clone());
+            return Some(Self { block, range });
+        }
+        let generation = HEAP_GENERATION.load(Ordering::Acquire);
+        // SAFETY: the caller's.
+        let input = unsafe { Self::pin(apu, len) }?;
+        *last = Some(Found {
+            generation,
+            apu,
+            len,
+            offset: input.range.start - input.block.host,
+            block: Arc::downgrade(&input.block),
+        });
+        Some(input)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -232,6 +285,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     });
     heap.blocks.insert(block.host, block);
     heap.by_apu.insert(apu, ptr as usize);
+    HEAP_GENERATION.fetch_add(1, Ordering::Release);
     drop(heap);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -247,6 +301,7 @@ fn heap_free(ptr: *mut u8) {
         return;
     };
     heap.by_apu.remove(&block.apu);
+    HEAP_GENERATION.fetch_add(1, Ordering::Release);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
     drop(block);
@@ -527,6 +582,8 @@ struct Voice {
     ended: bool,
     /// First observation of both inputs empty, while keeping the decoder warm.
     dry_since: Option<Instant>,
+    /// Of each of the two inputs ([`Input::pin_again`]).
+    found: [Option<Found>; 2],
     trace: Trace,
 }
 
@@ -544,6 +601,7 @@ impl Voice {
             skip,
             ended: false,
             dry_since: None,
+            found: [None, None],
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -905,6 +963,7 @@ impl Xma {
         let size = context.field(0, 22, 5).max(1);
         let read = advance_block(context.field(9, 0, 5), blocks, size);
         context.set_field(9, 0, 5, read);
+        let mut served = false;
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
             if tuning().lead_ms != 0
@@ -914,6 +973,11 @@ impl Xma {
                 while let Some(write) = fill_block(context, voice, Writer::Mixer) {
                     publish(context, write);
                 }
+                served = lead_holds(
+                    context.field(1, 31, 1) == 0,
+                    voice.pcm.len(),
+                    context.sample_rate() as usize * tuning().lead_ms as usize / 1000 * context.channels(),
+                );
             }
         }
         taken.blocks += blocks as usize;
@@ -922,7 +986,12 @@ impl Xma {
         #[cfg(feature = "diagnostics")]
         count::record_read(context, blocks, read);
         drop(taken);
-        wake_decoder_slot(index);
+        // A voice with its ring full and lead to spare can wait for the
+        // decoder's own 2 ms round.
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !(served && audit_on(&ON, "VODKA_AUD_10_4")) {
+            wake_decoder_slot(index);
+        }
     }
 
     /// Fills this worker's contexts one block at a time. Each context
@@ -930,7 +999,7 @@ impl Xma {
     /// `busy` is the caller's list, kept between calls for its memory.
     /// Returns how many contexts are enabled.
     fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) -> u32 {
-        let start = Instant::now();
+        let start = diagnostico::Relogio::agora();
         busy.clear();
         // Two workers own even and odd slots. A lone successful spawn owns both.
         let partition = match workers {
@@ -980,6 +1049,12 @@ impl Xma {
     }
 }
 
+/// Whether the mixer's own refill left nothing urgent: the ring is full and
+/// at least half of the lead (`want` samples) is still decoded.
+fn lead_holds(ring_full: bool, buffered: usize, want: usize) -> bool {
+    ring_full && want != 0 && buffered >= want / 2
+}
+
 /// Decodes ahead and writes one block when the ring has room.
 fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>, tuning: &Tuning) -> bool {
     if context.field(0, 22, 5) == 0 {
@@ -990,6 +1065,7 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
     // given fewer than that, and its voice never finishes.
     let t = &mut voice.trace;
     if voice.ended
+        && tracing::enabled!(tracing::Level::DEBUG)
         && voice.pcm.is_empty()
         && !t.stall_said
         && t.ended_ms.is_some_and(|ended| t.since.elapsed().as_millis() > ended + 1000)
@@ -1200,7 +1276,9 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     let frame = {
         // SAFETY: current was selected from the valid inputs above. The
         // decoder releases it only after copying the frame to private scratch.
-        let input = unsafe { Input::pin(address & !0x7ff, packets as usize * xma::PACKET_BYTES) };
+        let input = unsafe {
+            Input::pin_again(&mut voice.found[current as usize], address & !0x7ff, packets as usize * xma::PACKET_BYTES)
+        };
         input.and_then(|input| {
             let data = input.bytes();
             if at < 32 {
@@ -1297,8 +1375,16 @@ fn wake_decoder_slot(index: u32) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         // Even an enable between the scan and park leaves a
                         // token: the bit is published before the owner's unpark.
-                        let rest_ms = if active == 0 { 20 } else { 2 };
-                        std::thread::park_timeout(Duration::from_millis(rest_ms));
+                        // With no voice on, only an enable or a command wakes
+                        // it (`VODKA_AUD_10_3=0`: every 20 ms as before).
+                        static SLEEP: OnceLock<bool> = OnceLock::new();
+                        if active != 0 {
+                            std::thread::park_timeout(Duration::from_millis(2));
+                        } else if audit_on(&SLEEP, "VODKA_AUD_10_3") {
+                            std::thread::park();
+                        } else {
+                            std::thread::park_timeout(Duration::from_millis(20));
+                        }
                         #[cfg(feature = "diagnostics")]
                         if active > 0 {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1576,6 +1662,34 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn the_decoder_is_left_asleep_only_with_a_full_ring_and_half_the_lead() {
+        assert!(lead_holds(true, 1440, 2880));
+        assert!(!lead_holds(true, 1439, 2880));
+        assert!(!lead_holds(false, 9999, 2880));
+        assert!(!lead_holds(true, 9999, 0));
+    }
+
+    #[test]
+    fn a_found_input_is_not_reused_after_the_block_is_freed() {
+        let (ptr, apu) = heap_alloc(4096, 16).unwrap();
+        let mut last = None;
+        // SAFETY: nothing writes the block while the inputs live.
+        unsafe {
+            drop(Input::pin_again(&mut last, apu, 2048).unwrap());
+            let again = Input::pin_again(&mut last, apu, 2048).unwrap();
+            assert_eq!(again.bytes().as_ptr(), ptr.cast_const());
+            drop(again);
+            heap_free(ptr);
+            assert!(Input::pin_again(&mut last, apu, 2048).is_none());
+        }
     }
 }
 

@@ -496,11 +496,79 @@ fn unreached(address: u64, what: &str) -> ! {
     std::process::abort()
 }
 
+/// The hash of the sets keyed by a handle, the layer's own number: one
+/// multiplication in place of SipHash.
+#[derive(Clone, Copy, Default)]
+struct HandleHasher(u64);
+
+impl std::hash::Hasher for HandleHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        // Folded so that handles that share low bits still spread.
+        let h = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+type HandleBuild = std::hash::BuildHasherDefault<HandleHasher>;
+
+/// Which handles a locked set may hold, readable with no lock: a release of
+/// a handle it certainly does not hold skips the lock. Written only under
+/// the set's lock. A handle goes into its set before the title has it, so
+/// whatever hands it to the releasing thread also hands it the bit.
+struct Held(AtomicU64);
+
+impl Held {
+    const fn new() -> Self {
+        Held(AtomicU64::new(0))
+    }
+
+    fn bit(handle: u64) -> u64 {
+        1 << (handle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+    }
+
+    fn add(&self, handle: u64) {
+        self.0.fetch_or(Self::bit(handle), Ordering::Release);
+    }
+
+    #[inline]
+    fn may_hold(&self, handle: u64) -> bool {
+        self.0.load(Ordering::Acquire) & Self::bit(handle) != 0
+    }
+
+    /// After a removal that left the set empty.
+    fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
 /// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SMALL: LazyLock<Mutex<HashMap<u64, u32, HandleBuild>>> = LazyLock::new(Default::default);
 
 /// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CPU_READ: LazyLock<Mutex<HashSet<u64, HandleBuild>>> = LazyLock::new(Default::default);
+static CPU_READ_HELD: Held = Held::new();
+
+fn cpu_read_released(handle: u64) {
+    if CPU_READ_HELD.may_hold(handle) {
+        let mut set = CPU_READ.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&handle);
+        if set.is_empty() {
+            CPU_READ_HELD.clear();
+        }
+    }
+}
 
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
@@ -544,7 +612,9 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
     };
     let handle = layer::hand_out(&range);
     if cpu_read {
-        CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
+        let mut set = CPU_READ.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(handle);
+        CPU_READ_HELD.add(handle);
     }
     handle
 }
@@ -569,7 +639,7 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
         return None;
     }
     let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    cpu_read_released(handle);
     layer::release(handle);
     match counted {
         Some(bytes) if bytes != size => {
@@ -591,7 +661,7 @@ fn release_in_place(handle: u64) {
         warn(Warn::NotHandle, || format!("an in-place range given back is no handle ({handle:#x})"));
         return;
     }
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    cpu_read_released(handle);
     layer::release(handle);
 }
 
@@ -1809,8 +1879,20 @@ extern "system" fn release(texture: u64) -> u64 {
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
-            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+            if RAMP_HELD.may_hold(memory) {
+                let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+                images.remove(&memory);
+                if images.is_empty() {
+                    RAMP_HELD.clear();
+                }
+            }
+            if ROWS_HELD.may_hold(memory) {
+                let mut rows = ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner());
+                rows.remove(&memory);
+                if rows.is_empty() {
+                    ROWS_HELD.clear();
+                }
+            }
         }
     }
     0
@@ -2184,7 +2266,8 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
 
 /// The colour ramp's plain images, by handle, from the first sample of a
 /// texture to its release ([`release`]).
-static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>, HandleBuild>>> = LazyLock::new(Default::default);
+static RAMP_HELD: Held = Held::new();
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.
@@ -2230,6 +2313,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     // SAFETY: `plain`'s bytes.
     unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
     let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+    RAMP_HELD.add(handle);
     images.entry(handle).or_insert(plain).as_ptr() as u64
 }
 
@@ -2390,13 +2474,17 @@ extern "system" fn rows_from_memory(object: u64) {
 }
 
 /// Warn once per handle until [`release`], but retry on each object.
-static ROWS_MISSING: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static ROWS_MISSING: LazyLock<Mutex<HashSet<u64, HandleBuild>>> = LazyLock::new(Default::default);
+static ROWS_HELD: Held = Held::new();
 
 fn rows_memory(handle: u64, len: usize) -> Option<std::sync::Arc<[u8]>> {
     match layer::memory_start(handle, len) {
         Ok(bytes) => Some(bytes),
         Err(why) => {
-            if ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).insert(handle) {
+            let mut missing = ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner());
+            ROWS_HELD.add(handle);
+            if missing.insert(handle) {
+                drop(missing);
                 tracing::warn!(
                     "mips: cannot read {len} bytes of loaded handle {handle:#x} at 0x14404d956 ({why}), \
                      leaving the object with no rows (said once per handle)"

@@ -66,7 +66,7 @@ impl Made {
         if striped {
             Self::Striped(Box::new(Striped {
                 locks: (0..count.min(STRIPES)).map(|_| Stripe(Mutex::new(()))).collect(),
-                keys: (0..count).map(|_| AtomicU64::new(0)).collect(),
+                keys: zeroed(count),
             }))
         } else {
             Self::Single(Mutex::new(vec![0; count]))
@@ -179,6 +179,40 @@ fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     }
 }
 
+/// Types whose initial value is all zero bytes.
+///
+/// # Safety
+/// All zero bytes must be a valid value of the type.
+pub(crate) unsafe trait Zeroed {}
+// SAFETY: integers' atomics, zero.
+unsafe impl Zeroed for std::sync::atomic::AtomicU8 {}
+// SAFETY: as above.
+unsafe impl Zeroed for AtomicU32 {}
+// SAFETY: as above.
+unsafe impl Zeroed for AtomicU64 {}
+// SAFETY: as above, two of them.
+unsafe impl Zeroed for (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize) {}
+
+/// `count` zeros taken from the allocator already zeroed: the tables by
+/// view heap slot are hundreds of thousands long and mostly never touched,
+/// and a page the system hands out zeroed takes no memory until written
+/// (writing each element would touch every one).
+pub(crate) fn zeroed<T: Zeroed>(count: usize) -> Box<[T]> {
+    let layout = std::alloc::Layout::array::<T>(count).expect("table size");
+    if layout.size() == 0 {
+        return Box::default();
+    }
+    // SAFETY: a layout of non-zero size; `Zeroed` makes the zero bytes
+    // valid values, and the box frees with the same layout.
+    unsafe {
+        let data = std::alloc::alloc_zeroed(layout).cast::<T>();
+        if data.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, count))
+    }
+}
+
 /// State shared by the slot locks. A buffer word can contain bits from
 /// several stripes, so membership changes are atomic.
 pub(crate) struct Mirror {
@@ -196,8 +230,8 @@ impl Mirror {
 
     pub(crate) fn allocate(words: usize, slots: usize) -> Self {
         Self {
-            strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
-            buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            strides: zeroed(words),
+            buffers: zeroed(slots.div_ceil(64)),
         }
     }
 
@@ -241,12 +275,15 @@ struct Backlog {
     pending: VecDeque<Reaped>,
     objects: usize,
     bytes: u64,
+    /// The worker waits on [`WAKE`]: only then is it woken.
+    idle: bool,
 }
 
 static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
     pending: VecDeque::new(),
     objects: 0,
     bytes: 0,
+    idle: false,
 });
 static WAKE: Condvar = Condvar::new();
 
@@ -277,7 +314,9 @@ fn reaper() {
         {
             let mut backlog = lock(&BACKLOG);
             while backlog.pending.is_empty() {
+                backlog.idle = true;
                 backlog = WAKE.wait(backlog).unwrap_or_else(|e| e.into_inner());
+                backlog.idle = false;
             }
             let count = backlog.pending.len().min(SLICE);
             slice.extend(backlog.pending.drain(..count));
@@ -322,7 +361,7 @@ pub(crate) fn reap(items: Vec<Reaped>) {
         backlog.bytes += item.bytes;
         backlog.pending.push_back(item);
     }
-    let wake = !backlog.pending.is_empty();
+    let wake = backlog.idle && !backlog.pending.is_empty();
     drop(backlog);
     if wake {
         WAKE.notify_one();

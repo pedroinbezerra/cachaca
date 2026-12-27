@@ -587,7 +587,7 @@ fn read(name: &str) -> Found {
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
-    let began = Instant::now();
+    let began = diagnostico::Relogio::agora();
     let found = match read_payload(&path_of(dir, name)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) | Ok(None) => Found::Damaged,
@@ -627,9 +627,9 @@ impl Timed {
 
     fn add(&self, took: Duration) {
         let us = took.as_micros() as u64;
-        self.0[0].fetch_add(1, Relaxed);
-        self.0[1].fetch_add(us, Relaxed);
-        self.0[2].fetch_max(us, Relaxed);
+        diagnostico::soma(&self.0[0], 1);
+        diagnostico::soma(&self.0[1], us);
+        diagnostico::maior(&self.0[2], us);
     }
 
     fn n(&self) -> u64 {
@@ -775,7 +775,7 @@ pub(super) fn pipeline(
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob, source) => {
-            let created = Instant::now();
+            let created = diagnostico::Relogio::agora();
             let made = {
                 let _call = call("load", name);
                 create(Attempt { name, cached: Some(&blob) })
@@ -827,7 +827,7 @@ pub(super) fn pipeline(
             ("its blob damaged".to_owned(), true)
         }
     };
-    let created = Instant::now();
+    let created = diagnostico::Relogio::agora();
     let pso = {
         let _call = call("make", name);
         create(Attempt { name, cached: None })?
@@ -845,7 +845,7 @@ pub(super) fn pipeline(
     if DIR.get().is_none() {
         return Ok(pso);
     }
-    let asked = Instant::now();
+    let asked = diagnostico::Relogio::agora();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
     let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
@@ -1037,7 +1037,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     let len = blob.len() as u64;
     let cap = queue_cap(crate::host::available_commit_headroom());
     let patience = room_patience();
-    let began = Instant::now();
+    let began = diagnostico::Relogio::agora();
     let room = QUEUED_BYTES.acquire(len, cap, patience);
     let waited = began.elapsed();
     if waited >= Duration::from_millis(1) {
@@ -1154,7 +1154,7 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
         }
         return;
     }
-    let began = Instant::now();
+    let began = diagnostico::Relogio::agora();
     let seq = TMP_SEQ.fetch_add(1, Relaxed);
     let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     let written = (|| -> std::io::Result<()> {

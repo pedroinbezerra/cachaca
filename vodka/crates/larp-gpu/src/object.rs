@@ -148,7 +148,11 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let held = hold();
-            private_data().retain(|&(object, _), _| object != this as usize);
+            if PRIVATE_USED.load(Ordering::Acquire) {
+                let at = this as usize;
+                // Only this object's entries: the key is ordered by it.
+                private_data().extract_if((at, [0; 16])..=(at, [0xFF; 16]), |_, _| true).for_each(drop);
+            }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             drop(held);
@@ -161,6 +165,10 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
 
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+/// Whether any was ever set: until then a release takes no lock for it.
+/// (Set before the entry goes in; the release of its object comes after that
+/// call, on whatever thread.)
+static PRIVATE_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -205,6 +213,9 @@ extern "system" fn set_private_data(
     let Some(&id) = (unsafe { id.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if !data.is_null() {
+        PRIVATE_USED.store(true, Ordering::Release);
+    }
     let mut map = private_data();
     if data.is_null() {
         map.remove(&(this as usize, id));
@@ -240,6 +251,10 @@ pub(crate) fn title_name(this: This) -> Option<String> {
 /// The object methods' name setter: names reach our log, and the host copy
 /// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+    // Nothing takes the name: it is not even converted.
+    if !crate::host::names_on() && !tracing::enabled!(tracing::Level::TRACE) {
+        return S_OK;
+    }
     let name = if name.is_null() {
         String::new()
     } else {

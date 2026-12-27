@@ -39,7 +39,6 @@ pub mod playstation;
 mod ps5_trigger;
 pub(crate) mod sticks;
 mod taps;
-mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
@@ -259,8 +258,8 @@ impl Packets {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
-            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
-            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+            diagnostico::soma(&HOST_PACKETS[slot], 1);
+            diagnostico::soma(&HOST_PACKET_STEPS[slot], u64::from(steps));
         }
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
@@ -1512,14 +1511,14 @@ impl Hub {
         stats::poll_begins();
         let mode = playstation::mode();
         let (mut pads, ps_slots, keys, scripted) = {
-            let asked = Instant::now();
+            let asked = diagnostico::Relogio::agora();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
             let mut scripted = pads[0];
             source.apply_script(&mut scripted);
-            let typed = Instant::now();
+            let typed = diagnostico::Relogio::agora();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
             (pads, ps_slots, keys, scripted)
@@ -2194,7 +2193,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
-    let asked = Instant::now();
+    let asked = diagnostico::Relogio::agora();
     let wanted = feedback.motors(speed(low), speed(high));
     device.hub().rumble.store(wanted.0, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
@@ -2342,7 +2341,7 @@ pub(crate) fn module() -> HleModule {
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -2378,12 +2377,18 @@ mod host {
                 continue;
             }
             let mut state = XINPUT_STATE::default();
-            let asked = Instant::now();
+            let asked = diagnostico::Relogio::agora();
             // SAFETY: room for the state.
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
             stats::get_state(asked.elapsed(), false);
             connected.store(found, Ordering::Relaxed);
         }
+    }
+
+    /// Whether the empty slots are asked now, `waited` rechecks after the
+    /// last time.
+    fn recheck_now(pad_in_use: bool, waited: u32) -> bool {
+        !pad_in_use || waited >= 5
     }
 
     const BUTTONS: [(u16, u32); 14] = [
@@ -2439,9 +2444,19 @@ mod host {
                 empty_slots();
                 std::thread::spawn(|| {
                     larp_tracy::thread_name("gameinput: empty slots");
+                    // With a pad in use a second one is looked for less
+                    // often (`VODKA_AUD_11_12=0`: every time). The pause
+                    // stays short, so the pad that leaves is found again fast.
+                    let spare = std::env::var("VODKA_AUD_11_12").as_deref() != Ok("0");
+                    let mut waited = 0;
                     loop {
                         std::thread::sleep(EMPTY_SLOT_RECHECK);
-                        empty_slots();
+                        waited += 1;
+                        let in_use = CONNECTED.iter().any(|c| c.load(Ordering::Relaxed));
+                        if recheck_now(spare && in_use, waited) {
+                            waited = 0;
+                            empty_slots();
+                        }
                     }
                 });
             });
@@ -2449,7 +2464,7 @@ mod host {
                 return None;
             }
             let mut state = XINPUT_STATE::default();
-            let asked = Instant::now();
+            let asked = diagnostico::Relogio::agora();
             // SAFETY: room for the state.
             let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
             stats::get_state(asked.elapsed(), !failed);
@@ -2481,7 +2496,7 @@ mod host {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,
                 };
-                let asked = Instant::now();
+                let asked = diagnostico::Relogio::agora();
                 // SAFETY: a valid vibration; an empty slot just fails.
                 unsafe { XInputSetState(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
@@ -2491,20 +2506,61 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        if !focused() {
-            return Vec::new();
+        thread_local! {
+            /// The keys asked about; empty until made, and after focus loss
+            /// (the layout may change meanwhile).
+            static ASKED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
+        ASKED.with_borrow_mut(|asked| {
+            if !focused() {
+                asked.clear();
+                return Vec::new();
+            }
+            if asked.is_empty() {
+                static SOME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let some = *SOME.get_or_init(|| std::env::var("VODKA_AUD_11_1").as_deref() != Ok("0"));
+                asked.extend(asked_keys(|vk| {
+                    // SAFETY: plain query.
+                    !some || unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) } != 0
+                }));
+            }
             // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+            key_states(asked.iter().copied().filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0))
+        })
+    }
+
+    /// The virtual keys worth asking about: those with a physical key
+    /// (`scans`), and every one a binding can name whether or not the layout
+    /// gives it a scan code. Left/right modifier keys only, as devices report
+    /// them; no mouse buttons (below 0x08).
+    fn asked_keys(scans: impl Fn(u8) -> bool) -> impl Iterator<Item = u8> {
+        (0x08..=0xFE_u8).filter(move |&vk| {
+            !(0x10..=0x12).contains(&vk)
+                && (matches!(vk,
+                    0x08 | 0x09 | 0x0D | 0x13 | 0x14 | 0x1B | 0x20..=0x2E | 0x30..=0x39 | 0x41..=0x5D
+                    | 0x60..=0x87 | 0x90 | 0x91 | 0xA0..=0xA5 | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+                    || scans(vk))
+        })
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn keys_without_a_scan_code_are_asked_only_if_a_binding_can_name_them() {
+            let none: Vec<u8> = asked_keys(|_| false).collect();
+            assert!([b'W', 0x20, 0x70, 0x87, 0xA0, 0xC0].iter().all(|vk| none.contains(vk)));
+            assert!(![0x01, 0x10, 0x12, 0x88, 0xFE].iter().any(|vk| none.contains(vk)));
+            assert!(asked_keys(|vk| vk == 0xFE).any(|vk| vk == 0xFE));
+            assert!(!asked_keys(|_| true).any(|vk| vk < 0x08 || (0x10..=0x12).contains(&vk)));
+        }
+
+        #[test]
+        fn empty_slots_wait_longer_only_with_a_pad_in_use() {
+            assert!(recheck_now(false, 1));
+            assert!(!recheck_now(true, 4) && recheck_now(true, 5));
+        }
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {
@@ -2538,9 +2594,27 @@ mod host {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let window = GetForegroundWindow();
+            GetWindowThreadProcessId(window, &mut process);
+            let ours = process == GetCurrentProcessId();
+            FOREGROUND.set(Some((window as usize, ours)));
+            ours
         }
+    }
+
+    thread_local! {
+        /// What [`focused`] last saw on this thread, for [`foreground`].
+        static FOREGROUND: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The foreground window and whether it is ours, as the same poll's
+    /// [`focused`] saw it (asked now if it did not run). Each answer is used
+    /// once.
+    pub(super) fn foreground() -> (usize, bool) {
+        FOREGROUND.take().unwrap_or_else(|| {
+            focused();
+            FOREGROUND.take().unwrap_or_default()
+        })
     }
 
 }

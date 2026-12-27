@@ -14,7 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use diagnostico::Relogio;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -118,13 +118,13 @@ static STEP_NS: [[AtomicU64; 2]; STEPS.len()] = [const { [const { AtomicU64::new
 thread_local! {
     /// The stage of this thread's submission and when it began. A place
     /// entered inside a stage counts as the stage's.
-    static CLOCK: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+    static CLOCK: Cell<Option<(usize, Relogio)>> = const { Cell::new(None) };
 }
 
 /// Ends the thread's stage, if it is in a submission, and begins `next`.
 fn clock(next: Option<Place>) {
     let Some((stage, began)) = CLOCK.get() else { return };
-    let now = Instant::now();
+    let now = Relogio::agora();
     if let Some(ns) = STAGE_NS.get(stage) {
         ns.fetch_add((now - began).as_nanos() as u64, Relaxed);
     }
@@ -132,10 +132,10 @@ fn clock(next: Option<Place>) {
 }
 
 /// A step of a list, of kind `kind` of [`STEPS`], timed until it goes.
-pub(crate) struct Step(usize, Instant);
+pub(crate) struct Step(usize, Relogio);
 
 pub(crate) fn step(kind: usize) -> Step {
-    Step(kind, Instant::now())
+    Step(kind, Relogio::agora())
 }
 
 /// As [`step`] for the steps of a list, some two thousand a frame: the
@@ -150,8 +150,8 @@ pub(crate) fn list_step(kind: impl FnOnce() -> usize) -> Option<Step> {
 impl Drop for Step {
     fn drop(&mut self) {
         let [ns, times] = &STEP_NS[self.0];
-        ns.fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
-        times.fetch_add(1, Relaxed);
+        diagnostico::soma(ns, self.1.elapsed().as_nanos() as u64);
+        diagnostico::soma(times, 1);
     }
 }
 
@@ -232,7 +232,9 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
-    CLOCK.set(Some((Place::Lock as usize, Instant::now())));
+    if diagnostico::ligado() {
+        CLOCK.set(Some((Place::Lock as usize, Relogio::agora())));
+    }
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None, submission: true };
     }

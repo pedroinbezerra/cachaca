@@ -99,7 +99,12 @@ impl Module {
         {
             return;
         }
-        if self.pixel_stage && !pixel_wave_skip_enabled() {
+        // `VODKA_AUD_14B3`: pixel programs too, branching only where the condition is one
+        // value in the whole group (no vote; the helper lanes' share of that is unproven).
+        if self.pixel_stage
+            && !pixel_wave_skip_enabled()
+            && !crate::emit::key::audit(crate::emit::key::Audit::A14B3)
+        {
             return;
         }
         // `dx.op.waveAnyTrue` excludes pixel helper lanes, which can corrupt
@@ -112,6 +117,13 @@ impl Module {
             return;
         }
         self.guard_material_work_with(uniform_strict, allow_wave_skip, allow_loops);
+    }
+
+    /// The part of [`Self::guard_material_work`] that asks no vote of the wave.
+    pub(crate) fn guard_uniform_work(&mut self) {
+        if lighting_gates_enabled() && self.wave_uniform_mode() == (true, true) {
+            self.guard_material_work_with(true, false, loop_lighting_gates_enabled());
+        }
     }
 
     pub(crate) fn guard_material_work_with(

@@ -377,8 +377,8 @@ pub(crate) static NOT_IN_PLACE: [[std::sync::atomic::AtomicU64; 2]; 6] =
 
 /// Counts a read the kernel does, `why` as in [`NOT_IN_PLACE`].
 pub(crate) fn not_in_place(why: usize, len: usize) {
-    NOT_IN_PLACE[why][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    NOT_IN_PLACE[why][1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+    diagnostico::soma(&NOT_IN_PLACE[why][0], 1);
+    diagnostico::soma(&NOT_IN_PLACE[why][1], len as u64);
 }
 
 /// How a copy or fill step's first read of title memory went

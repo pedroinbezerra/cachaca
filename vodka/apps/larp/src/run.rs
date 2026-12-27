@@ -340,6 +340,8 @@ pub fn run(
         }
         // SAFETY: os dois módulos estão mapeados e ficam até o fim do processo.
         unsafe { larp_loader::juntar_codigo(&[("jogo", image.base()), ("vodka", &raw const NOSSA_BASE as usize)]) };
+        larp_gpu::atalho::instala(larp_loader::mudar_de_lugar, larp_loader::trocar_por_ram);
+        larp_loader::juntar_dados(larp_gpu::window_asked, larp_gpu::windows_asked);
     }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };

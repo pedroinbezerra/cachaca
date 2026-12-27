@@ -11,7 +11,7 @@
 //! such a texture that neither has reached ([`used`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -340,7 +340,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
-            ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+            diagnostico::soma(&ALIAS_DIRECT_HITS, 1);
             crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
@@ -350,7 +350,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             return true;
         }
         AliasPlan::Through(through) => {
-            ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
+            diagnostico::soma(&ALIAS_STAGED_HITS, 1);
             through
         }
     };
@@ -447,7 +447,7 @@ pub(crate) fn host_written(resource: This) {
     let new = crate::resource::note_host_written(resource);
     // Diagnostics: where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    if cfg!(feature = "diagnostics") && new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
@@ -472,6 +472,9 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// wrote: the copied texels are on the card in the other texture, and only
 /// [`alias`] brings them to this view.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
@@ -513,7 +516,9 @@ pub(crate) fn forget(resource: usize) {
     // Its memory may be given to other textures now (one run: most of the
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if cfg!(feature = "diagnostics") {
+        HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -648,7 +653,15 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     let of = last - first + 1;
     let mut there = 0;
     // SAFETY: plain data.
-    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    let (mut one, mut many): ([PSAPI_WORKING_SET_EX_INFORMATION; 1], [PSAPI_WORKING_SET_EX_INFORMATION; 256]);
+    // Most asks are of one page: 4 KiB are not zeroed for them.
+    let info: &mut [PSAPI_WORKING_SET_EX_INFORMATION] = if of == 1 {
+        one = unsafe { std::mem::zeroed() };
+        &mut one
+    } else {
+        many = unsafe { std::mem::zeroed() };
+        &mut many
+    };
     let mut page = first;
     while page <= last {
         let n = (last - page + 1).min(info.len());
@@ -679,6 +692,35 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+/// How many bytes of `[at, at + len)` take room in the PC's memory now
+/// (the developer mode's memory line).
+pub(crate) fn resident_bytes(at: usize, len: usize) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const KERNEL_PAGE: usize = 4096;
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    let (mut page, end, mut there) = (at / KERNEL_PAGE, (at + len).div_ceil(KERNEL_PAGE), 0);
+    while page < end {
+        let n = (end - page).min(info.len());
+        for (i, entry) in info[..n].iter_mut().enumerate() {
+            entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
+        }
+        // SAFETY: `n` entries of the size given; our own process.
+        let asked = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                info.as_mut_ptr().cast(),
+                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+            )
+        } != 0;
+        // SAFETY: plain data the query filled in.
+        there += info[..n].iter().filter(|e| asked && unsafe { e.VirtualAttributes.Flags } & 1 != 0).count() as u64;
+        page += n;
+    }
+    there * KERNEL_PAGE as u64
+}
+
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
@@ -686,6 +728,17 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 /// answer is none without a look at the pages between (two queries).
 /// (Every build: `LARP_FILLED_LEVELS`, `crate::texevents`.)
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    mapped(at, len, false)
+}
+
+/// How many of the first bytes of `[at, at + len)` are committed memory with
+/// no block missing before them: `[at, at + n)` has [`mapped_bytes`] `n` for
+/// every `n` up to it.
+pub(crate) fn mapped_prefix(at: *const u8, len: usize) -> u64 {
+    mapped(at, len, true)
+}
+
+fn mapped(at: *const u8, len: usize, prefix: bool) -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if len == 0 {
@@ -693,7 +746,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     }
     let start = at as usize;
     let end = start.saturating_add(len);
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
+    if !committed(at, 1) && (prefix || !committed((end - 1) as *const u8, 1)) {
         return 0;
     }
     // By 64 KiB block, one page asked of each: the title's memory is
@@ -735,6 +788,8 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
             let mut byte = [0u8];
             if valid || crate::host::read_into(probe, &mut byte) {
                 there += (hi - lo) as u64;
+            } else if prefix {
+                return there;
             }
         }
         block += n;

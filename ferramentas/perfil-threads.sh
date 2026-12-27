@@ -8,4 +8,4 @@ for i in $(seq 200); do kill -0 $C 2>/dev/null || break; P=$(pgrep -f "vodka\.ex
 sleep 14
 cat /proc/$P/maps > /tmp/perf-$N/maps; for t in /proc/$P/task/*; do echo "${t##*/} $(cat $t/comm)"; done > /tmp/perf-$N/threads
 perf record -q -e cycles:u -F 997 -p $P -o /tmp/perf-$N/data -- sleep 12 2>&1 | tail -3
-wait $C; tail -8 /tmp/ciclo-$N.txt | cut -c1-200; mkdir -p $M; mv /tmp/perf-$N/* $M/; rm -rf /tmp/perf-$N /tmp/ciclo-$N.txt; ls -la $M | tail -8
+wait $C; tail -8 /tmp/ciclo-$N.txt | cut -c1-200; mkdir -p $M; mv /tmp/perf-$N/* $M/; E=$D/../vodka/target/x86_64-pc-windows-msvc/release; cmp -s $E/vodka.exe ~/.cache/vodka-motor/rt/vodka.exe && cp -p $E/vodka.{exe,pdb} $M/ || echo "sem exe/pdb: a compilação não é a que rodou"; rm -rf /tmp/perf-$N /tmp/ciclo-$N.txt; ls -la $M | tail -8

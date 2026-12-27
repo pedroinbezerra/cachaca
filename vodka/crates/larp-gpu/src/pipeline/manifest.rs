@@ -515,6 +515,22 @@ pub(crate) fn expected(key: &str) -> Option<String> {
     Some(to_hex(&name))
 }
 
+/// Whether the manifest passes pipelines over and names a blob for `key` that
+/// is on disk: [`mode`], [`expected`] and `blobs::on_disk` with the loaded
+/// manifest asked for once and no name allocated.
+pub(crate) fn left_on_disk(key: &str) -> bool {
+    let Some(loaded) = active().filter(|loaded| loaded.mode == Mode::On) else { return false };
+    let Some(key) = hex16(key) else { return false };
+    let Some(name) = state(loaded).entries.get(&key).copied() else { return false };
+    let mut hex = [0u8; 32];
+    for (pair, byte) in hex.chunks_exact_mut(2).zip(name) {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        pair[0] = DIGITS[usize::from(byte >> 4)];
+        pair[1] = DIGITS[usize::from(byte & 15)];
+    }
+    super::blobs::on_disk(std::str::from_utf8(&hex).expect("ASCII hex"))
+}
+
 /// The title pipeline with `key` was made, loaded or passed over under the
 /// blob's name `name` (`blobs::take_last_name`). A key or name that is not
 /// 32 lower-case hex digits is not kept. A name that holds this run's own
@@ -901,7 +917,10 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
+    // (`VODKA_*`: only the switches the shader translator reads.)
+    (key.starts_with("LARP_")
+        || key.starts_with("VKD3D_")
+        || larp_shader::emit::key::LATER_SWITCHES.contains(&key.as_str()))
         // Shared translation settings include the override and the selected mask.
         && key != "LARP_AMD_FAST_FP"
         && !RUNTIME_ONLY.contains(&key.as_str())

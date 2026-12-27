@@ -92,9 +92,12 @@ static ROWS: Mutex<Option<HashMap<Tex, Row>>> = Mutex::new(None);
 /// `present`: the first level whose bytes were all there at the texture's
 /// last read (registry; [`NEVER_READ`], [`NONE_THERE`]; 0 for objects).
 pub(crate) fn bound(kind: usize, clamped: bool, tex: impl FnOnce() -> Tex, viewed: (u32, u32), held: u32, present: u32) {
-    BOUND[kind.min(KINDS - 1)].fetch_add(1, Relaxed);
+    if !diagnostico::ligado() {
+        return;
+    }
+    diagnostico::soma(&BOUND[kind.min(KINDS - 1)], 1);
     if clamped {
-        BOUND[CLAMPED].fetch_add(1, Relaxed);
+        diagnostico::soma(&BOUND[CLAMPED], 1);
     }
     if !lacking(kind) && !clamped {
         return;
@@ -163,29 +166,29 @@ static NAMED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn exposed(class: usize, held: bool, moved: Option<bool>, before: u8, in_flight: bool, name: impl FnOnce() -> String) {
     let i = usize::from(in_flight);
     if held {
-        HELD[0].fetch_add(1, Relaxed);
-        HELD[1].fetch_add(i as u64, Relaxed);
+        diagnostico::soma(&HELD[0], 1);
+        diagnostico::soma(&HELD[1], i as u64);
         if moved.is_some() {
-            HELD_SAME_LEVELS[0].fetch_add(1, Relaxed);
-            HELD_SAME_LEVELS[1].fetch_add(i as u64, Relaxed);
+            diagnostico::soma(&HELD_SAME_LEVELS[0], 1);
+            diagnostico::soma(&HELD_SAME_LEVELS[1], i as u64);
         }
         return;
     }
     let class = class.min(CLASSES - 1);
-    AT_ONCE[class][0].fetch_add(1, Relaxed);
-    AT_ONCE[class][1].fetch_add(i as u64, Relaxed);
+    diagnostico::soma(&AT_ONCE[class][0], 1);
+    diagnostico::soma(&AT_ONCE[class][1], i as u64);
     if let Some(alive) = moved {
-        MOVED[0][0].fetch_add(1, Relaxed);
-        MOVED[0][1].fetch_add(i as u64, Relaxed);
+        diagnostico::soma(&MOVED[0][0], 1);
+        diagnostico::soma(&MOVED[0][1], i as u64);
         if alive {
-            MOVED[1][0].fetch_add(1, Relaxed);
-            MOVED[1][1].fetch_add(i as u64, Relaxed);
+            diagnostico::soma(&MOVED[1][0], 1);
+            diagnostico::soma(&MOVED[1][1], i as u64);
         }
     }
     if class == 1 {
         let b = usize::from(before).min(BEFORES - 1);
-        NOTHING_BEFORE[b][0].fetch_add(1, Relaxed);
-        NOTHING_BEFORE[b][1].fetch_add(i as u64, Relaxed);
+        diagnostico::soma(&NOTHING_BEFORE[b][0], 1);
+        diagnostico::soma(&NOTHING_BEFORE[b][1], i as u64);
     }
     if in_flight && NAMED.fetch_add(1, Relaxed) < 16 {
         tracing::warn!(

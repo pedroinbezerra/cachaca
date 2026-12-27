@@ -505,11 +505,26 @@ impl Journal {
         Some(result)
     }
 
+    #[cfg(test)]
     pub(super) fn validate(
         &self,
         hash: blake3::Hash,
         stage: HwStage,
         dxil: &[u8],
+        call: impl FnOnce() -> super::prepare::PipelineCheck,
+    ) -> super::prepare::PipelineCheck {
+        self.validate_unless(hash, stage, dxil, || false, call)
+    }
+
+    /// [`Journal::validate`], with `reused` asked after the recovery's veto
+    /// and before the slot is armed: a pipeline it answers for reaches no
+    /// driver, so nothing is written for it.
+    pub(super) fn validate_unless(
+        &self,
+        hash: blake3::Hash,
+        stage: HwStage,
+        dxil: &[u8],
+        reused: impl FnOnce() -> bool,
         call: impl FnOnce() -> super::prepare::PipelineCheck,
     ) -> super::prepare::PipelineCheck {
         use super::prepare::PipelineCheck;
@@ -531,6 +546,9 @@ impl Journal {
         );
         if self.suspects.contains(&work.id) {
             return PipelineCheck::DeferredAfterCrash(work.id);
+        }
+        if lock(&self.failure).is_none() && reused() {
+            return PipelineCheck::Reused;
         }
         self.attempt(work, call).unwrap_or(PipelineCheck::NotRequested)
     }

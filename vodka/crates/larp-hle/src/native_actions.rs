@@ -543,6 +543,63 @@ struct EngineState {
     created: Vec<CreatedMap>,
     /// Whether all KBM source records (`0x1020..`, `0x2200..`) have been pre-registered.
     sources_registered: bool,
+    /// The controller records of the game's source map.
+    sources: SourceIndex,
+}
+
+/// Where the source map's records keyed by a controller source are. The map
+/// has 16 slots a group behind 16 control bytes: while no group's control
+/// bytes and no found record's key changed, the records are the same ones,
+/// without reading every slot. (A slot reused by a key with the same control
+/// byte is seen by the next forced rebuild, every [`SCAN_CADENCE`] frames.)
+#[derive(Default)]
+struct SourceIndex {
+    gptr: u64,
+    control: Vec<[u8; 16]>,
+    /// Record address and key, in the map's order.
+    records: Vec<(u64, u32)>,
+}
+
+impl SourceIndex {
+    /// # Safety
+    /// `gptr` holds `groups` groups of the map.
+    unsafe fn refresh(&mut self, groups: usize, gptr: u64, force: bool) {
+        let control_of = |g: usize| unsafe { ((gptr + (g * 0x790) as u64) as *const [u8; 16]).read_unaligned() };
+        if !force
+            && self.gptr == gptr
+            && self.control.len() == groups
+            && self.control.iter().enumerate().all(|(g, c)| control_of(g) == *c)
+            && self.records.iter().all(|&(rec, key)| unsafe { (rec as *const u32).read_unaligned() } == key)
+        {
+            return;
+        }
+        self.gptr = gptr;
+        self.control.clear();
+        self.records.clear();
+        for g in 0..groups {
+            let control = control_of(g);
+            self.control.push(control);
+            let blk = gptr + (g * 0x790) as u64;
+            for (j, &byte) in control.iter().enumerate() {
+                if byte >= 0x80 {
+                    continue;
+                }
+                let rec = blk + 0x10 + j as u64 * 0x78;
+                let key = unsafe { (rec as *const u32).read_unaligned() };
+                if (0x3000..=0x3013).contains(&key) {
+                    self.records.push((rec, key));
+                }
+            }
+        }
+    }
+}
+
+/// The source map's header: its groups and where they are, if plausible.
+unsafe fn source_map(base: u64) -> Option<(usize, u64)> {
+    let hdr = (base as usize + SOURCES_CAP) as *const u8;
+    let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
+    let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
+    (groups > 0 && groups < 4096 && ptr_ok(gptr)).then_some((groups, gptr))
 }
 
 fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
@@ -741,7 +798,14 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             lock(base + SYSTEM_LOCK);
             let mut st = engine_state();
             let changed = update_control_indices(base as u64, &mut st, layout_seat);
-            let scan = scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
+            let es = &mut *st;
+            let scan = scan_minigame_active(
+                base as u64,
+                &mut es.sources,
+                due_scan || !source_index_on(),
+                &es.minigame_ctls,
+                &es.camera_look_ctls,
+            );
             let (context, matched_ctl) = scan.stick;
             let previous = trigger_context();
             let triggers = scan.triggers(on_foot_in_world, paused, previous);
@@ -798,7 +862,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 }
             }
             if patch_native {
-                sync_created_mappings(base, &st);
+                sync_created_mappings(base, &mut st);
             }
             drop(st);
             unlock(base + SYSTEM_LOCK);
@@ -1066,25 +1130,28 @@ impl MinigameScan {
 /// can validate the exact source-map and mapping offsets against a synthetic arena.
 unsafe fn scan_minigame_active(
     base: u64,
+    index: &mut SourceIndex,
+    rebuild: bool,
     minigame_ctls: &[u16],
     camera_look_ctls: &[u16],
 ) -> MinigameScan {
     let (controls_count, controls_ptr) = unsafe { controls_header(base) }.unwrap_or((0, 0));
-    let hdr = (base as usize + SOURCES_CAP) as *const u8;
-    let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
-    let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
+    let Some((groups, gptr)) = (unsafe { source_map(base) }) else {
+        return MinigameScan::IDLE;
+    };
     unsafe {
-        scan_minigame_active_in_map(
-            groups,
-            gptr,
-            controls_count,
-            controls_ptr,
-            minigame_ctls,
-            camera_look_ctls,
-        )
+        index.refresh(groups, gptr, rebuild);
+        scan_records(&index.records, controls_count, controls_ptr, minigame_ctls, camera_look_ctls)
     }
 }
 
+/// `VODKA_AUD_10_5=0`: walk the whole source map at every update.
+fn source_index_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_AUD_10_5").as_deref() != Ok("0"))
+}
+
+#[cfg(test)]
 unsafe fn scan_minigame_active_in_map(
     groups: usize,
     gptr: u64,
@@ -1096,6 +1163,20 @@ unsafe fn scan_minigame_active_in_map(
     if groups == 0 || groups >= 4096 || !ptr_ok(gptr) {
         return MinigameScan::IDLE;
     }
+    let mut index = SourceIndex::default();
+    unsafe {
+        index.refresh(groups, gptr, true);
+        scan_records(&index.records, controls_count, controls_ptr, minigame_ctls, camera_look_ctls)
+    }
+}
+
+unsafe fn scan_records(
+    records: &[(u64, u32)],
+    controls_count: usize,
+    controls_ptr: u64,
+    minigame_ctls: &[u16],
+    camera_look_ctls: &[u16],
+) -> MinigameScan {
     // Trigger hashes come directly from the control table, independently of the stick caches.
     let scan_sticks = !minigame_ctls.is_empty() || !camera_look_ctls.is_empty();
     if !scan_sticks && (controls_count == 0 || !ptr_ok(controls_ptr)) {
@@ -1108,63 +1189,54 @@ unsafe fn scan_minigame_active_in_map(
     let mut any_camera_look = false;
     let mut radio = None;
     let mut first_active_non_camera: Option<u16> = None;
-    for g in 0..groups {
-        let blk = gptr + (g * 0x790) as u64;
-        for j in 0..16u64 {
-            let ctrl = unsafe { ((blk + j) as *const u8).read() };
-            if ctrl >= 0x80 {
+    for &(rec, key) in records {
+        let trigger_source = match key {
+            LEFT_TRIGGER | RIGHT_TRIGGER | LEFT_X | LEFT_Y => true,
+            RIGHT_X | RIGHT_Y if scan_sticks => false,
+            _ => continue,
+        };
+        for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
+            let n = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
+            let p = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
+            if n == 0 || n > 256 || !ptr_ok(p) {
                 continue;
             }
-            let rec = blk + 0x10 + j * 0x78;
-            let key = unsafe { (rec as *const u32).read_unaligned() };
-            let trigger_source = match key {
-                LEFT_TRIGGER | RIGHT_TRIGGER | LEFT_X | LEFT_Y => true,
-                RIGHT_X | RIGHT_Y if scan_sticks => false,
-                _ => continue,
-            };
-            for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
-                let n = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
-                let p = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
-                if n == 0 || n > 256 || !ptr_ok(p) {
+            for q in 0..n {
+                let m = unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() };
+                if !ptr_ok(m) {
                     continue;
                 }
-                for q in 0..n {
-                    let m = unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() };
-                    if !ptr_ok(m) {
-                        continue;
+                let ctl = unsafe { ((m + 0x18) as *const u16).read_unaligned() };
+                let active = unsafe { ((m + 0x41) as *const u8).read() };
+                if active != 1 {
+                    continue;
+                }
+                if !unsafe { control_enabled(controls_ptr, controls_count, ctl) } {
+                    continue;
+                }
+                // A marker can follow both triggers, including on the left stick.
+                if trigger_source {
+                    if controls_ptr != 0 && usize::from(ctl) < controls_count {
+                        let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
+                        script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
+                        script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
+                        drill_marker |= DEFAULT_DRILL_SIGNATURE.contains(&hash);
                     }
-                    let ctl = unsafe { ((m + 0x18) as *const u16).read_unaligned() };
-                    let active = unsafe { ((m + 0x41) as *const u8).read() };
-                    if active != 1 {
-                        continue;
-                    }
-                    if !unsafe { control_enabled(controls_ptr, controls_count, ctl) } {
-                        continue;
-                    }
-                    // A marker can follow both triggers, including on the left stick.
-                    if trigger_source {
-                        if controls_ptr != 0 && usize::from(ctl) < controls_count {
-                            let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
-                            script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
-                            script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
-                            drill_marker |= DEFAULT_DRILL_SIGNATURE.contains(&hash);
-                        }
-                        continue;
-                    }
-                    if minigame_ctls.contains(&ctl) {
-                        // Finish the same scan in case trigger records follow.
-                        known.get_or_insert(ctl);
-                        continue;
-                    }
-                    if camera_look_ctls.contains(&ctl) {
-                        any_camera_look = true;
-                    } else if !any_camera_look && radio.is_none() {
-                        first_active_non_camera.get_or_insert(ctl);
-                        if controls_ptr != 0 && usize::from(ctl) < controls_count
-                            && unsafe { control_hash(controls_ptr, usize::from(ctl)) } == RADIO_STICK_HASH
-                        {
-                            radio = Some(ctl);
-                        }
+                    continue;
+                }
+                if minigame_ctls.contains(&ctl) {
+                    // Finish the same scan in case trigger records follow.
+                    known.get_or_insert(ctl);
+                    continue;
+                }
+                if camera_look_ctls.contains(&ctl) {
+                    any_camera_look = true;
+                } else if !any_camera_look && radio.is_none() {
+                    first_active_non_camera.get_or_insert(ctl);
+                    if controls_ptr != 0 && usize::from(ctl) < controls_count
+                        && unsafe { control_hash(controls_ptr, usize::from(ctl)) } == RADIO_STICK_HASH
+                    {
+                        radio = Some(ctl);
                     }
                 }
             }
@@ -1658,7 +1730,7 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
 
 /// Keeps created PC-only mappings (`INPUT_NEXT_WEAPON` / `INPUT_PREV_WEAPON`) active
 /// whenever `INPUT_JUMP` is active, and listed under their button source while active.
-unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
+unsafe fn sync_created_mappings(base: usize, st: &mut EngineState) {
     if st.created.is_empty() {
         return;
     }
@@ -1688,38 +1760,26 @@ unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
             }
         }
     }
-    if !jump_active {
-        let hdr = (base + SOURCES_CAP) as *const u8;
-        let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
-        let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
-        if groups > 0 && groups < 4096 && ptr_ok(gptr) {
-            'outer: for g in 0..groups {
-                let blk = gptr + (g * 0x790) as u64;
-                for j in 0..16u64 {
-                    if unsafe { ((blk + j) as *const u8).read() } >= 0x80 {
-                        continue;
-                    }
-                    let rec = blk + 0x10 + j * 0x78;
-                    let key = unsafe { (rec as *const u32).read_unaligned() };
-                    if !(0x3000..=0x3013).contains(&key) {
-                        continue;
-                    }
-                    for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
-                        let ln = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
-                        let lp = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
-                        if ln == 0 || ln > 256 || !ptr_ok(lp) {
-                            continue;
-                        }
-                        for q in 0..ln {
-                            let m = unsafe { ((lp + (q * 8) as u64) as *const u64).read_unaligned() };
-                            if ptr_ok(m)
-                                && unsafe { ((m + 0x18) as *const u16).read_unaligned() } == jump_ctl
-                                && unsafe { ((m + 0x41) as *const u8).read() } == 1
-                            {
-                                jump_active = true;
-                                break 'outer;
-                            }
-                        }
+    if !jump_active
+        && let Some((groups, gptr)) = unsafe { source_map(base as u64) }
+    {
+        // `bind_actions` may have just inserted into the map: checked again.
+        unsafe { st.sources.refresh(groups, gptr, !source_index_on()) };
+        'outer: for &(rec, _) in &st.sources.records {
+            for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
+                let ln = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
+                let lp = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
+                if ln == 0 || ln > 256 || !ptr_ok(lp) {
+                    continue;
+                }
+                for q in 0..ln {
+                    let m = unsafe { ((lp + (q * 8) as u64) as *const u64).read_unaligned() };
+                    if ptr_ok(m)
+                        && unsafe { ((m + 0x18) as *const u16).read_unaligned() } == jump_ctl
+                        && unsafe { ((m + 0x41) as *const u8).read() } == 1
+                    {
+                        jump_active = true;
+                        break 'outer;
                     }
                 }
             }
@@ -1849,6 +1909,32 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_source_index_follows_the_maps_control_bytes_and_keys() {
+        #[repr(C, align(8))]
+        struct Group([u8; 0x790]);
+        let mut group = Box::new(Group([0; 0x790]));
+        group.0[..16].fill(0xff);
+        let put = |g: &mut Group, slot: usize, key: u32| {
+            g.0[slot] = 1;
+            let at = 0x10 + slot * 0x78;
+            g.0[at..at + 4].copy_from_slice(&key.to_le_bytes());
+        };
+        put(&mut group, 2, RIGHT_X);
+        put(&mut group, 3, 0x1020);
+        let gptr = group.0.as_mut_ptr() as u64;
+        let mut index = SourceIndex::default();
+        let keys = |i: &SourceIndex| i.records.iter().map(|r| r.1).collect::<Vec<_>>();
+        unsafe { index.refresh(1, gptr, false) };
+        assert_eq!(keys(&index), [RIGHT_X]);
+        put(&mut group, 5, LEFT_TRIGGER);
+        unsafe { index.refresh(1, gptr, false) };
+        assert_eq!(keys(&index), [RIGHT_X, LEFT_TRIGGER]);
+        put(&mut group, 2, LEFT_Y);
+        unsafe { index.refresh(1, gptr, false) };
+        assert_eq!(keys(&index), [LEFT_Y, LEFT_TRIGGER]);
+    }
 
     #[test]
     fn layout_scan_uses_active_single_pad_inputs_and_prefers_the_original_button() {
@@ -2249,7 +2335,7 @@ mod tests {
             headers[MAP + 8..MAP + 16].copy_from_slice(&(group.0.as_ptr() as u64).to_le_bytes());
             let base = headers.as_ptr() as u64 - CONTROLS_COUNT as u64;
             // SAFETY: both header RVAs point into headers and all referenced arrays stay live.
-            let result = unsafe { scan_minigame_active(base, &[], &[]) };
+            let result = unsafe { scan_minigame_active(base, &mut SourceIndex::default(), true, &[], &[]) };
             assert_eq!(result.stick, (StickContext::Idle, None));
             result.trigger_pair
         };

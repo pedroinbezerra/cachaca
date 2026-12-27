@@ -128,9 +128,17 @@ pub fn enxuga(ms: &[u32], fs: Option<&[u32]>) -> Option<Vec<u32>> {
     // Os caminhos até algo que ninguém lê.
     let mut mortos = HashMap::new();
     let mut presas = HashSet::new();
+    // Os ids são densos: a maioria das palavras sai daqui sem consultar a tabela.
+    let mut e_var = vec![false; ms[3] as usize];
+    for &v in m.vars.keys() {
+        if let Some(x) = e_var.get_mut(v as usize) {
+            *x = true;
+        }
+    }
     for i in &m.ins[m.corpo..] {
         let base = CAMINHO.contains(&op(i)).then(|| i[3]);
         for (k, p) in i.iter().enumerate().skip(1) {
+            if !e_var.get(*p as usize).copied().unwrap_or(false) { continue }
             let Some(&v) = m.vars.get(p) else { continue };
             let morto = k == 3 && base == Some(*p) && i.len() > 4 && {
                 // A primeira dimensão é o vértice, ou a primitiva.

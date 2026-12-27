@@ -39,11 +39,17 @@ pub const NO_PACKAGE: HRESULT = 0x8924_5208_u32 as i32;
 /// Our installation's identifier: the title id in hex (titles keep it in 33
 /// bytes and hand it back to us).
 pub fn identifier() -> String {
-    format!("{:08X}", runtime::title().id)
+    format!("{:08X}", runtime::title_id())
 }
 
 fn is_ours(id: *const c_char) -> bool {
-    text(id).is_some_and(|id| id == identifier())
+    // SAFETY: the title passes a NUL-terminated string or null.
+    !id.is_null() && is_identifier(unsafe { std::ffi::CStr::from_ptr(id) }.to_bytes(), runtime::title_id())
+}
+
+/// Whether `text` is what [`identifier`] writes for `title`, without writing it.
+fn is_identifier(text: &[u8], title: u32) -> bool {
+    text.len() == 8 && text.iter().enumerate().all(|(i, &c)| c == b"0123456789ABCDEF"[(title >> (28 - 4 * i)) as usize & 15])
 }
 
 /// Bytes in the package folder, counted once.
@@ -327,3 +333,18 @@ static VTABLE: Methods<40> = Methods([
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138
 ]);
+
+#[cfg(test)]
+mod identifier_tests {
+    use super::*;
+
+    #[test]
+    fn the_identifier_is_compared_as_it_is_written() {
+        for title in [0, 0x1234_ABCD, u32::MAX] {
+            assert!(is_identifier(format!("{title:08X}").as_bytes(), title));
+        }
+        assert!(!is_identifier(b"1234abcd", 0x1234_ABCD));
+        assert!(!is_identifier(b"1234ABCD0", 0x1234_ABCD));
+        assert!(!is_identifier(b"1234ABCE", 0x1234_ABCD));
+    }
+}

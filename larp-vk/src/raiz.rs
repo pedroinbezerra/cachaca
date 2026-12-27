@@ -4,7 +4,7 @@
 //! assinatura são os 256 bytes que as placas oferecem.
 use crate::{Base, R};
 use ash::vk;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::{Acquire, Release}}};
 
 /// De um endereço ao buffer que o cobre: qual, onde, e quanto resta dele.
 pub type Acha = fn(u64) -> Option<(vk::Buffer, u64, u64)>;
@@ -15,6 +15,39 @@ static EMPURRA: OnceLock<Acha> = OnceLock::new();
 pub fn empurra_constantes(b: &Base, acha: Acha) {
     if b.empurra.is_some() {
         let _ = EMPURRA.set(acha);
+    }
+}
+/// Muda a cada buffer que sai: o que se achou antes pode não valer mais.
+static VEZ: AtomicU64 = AtomicU64::new(0);
+pub fn buffer_saiu() {
+    VEZ.fetch_add(1, Release);
+}
+pub(crate) fn vez() -> u64 {
+    VEZ.load(Acquire)
+}
+
+/// O último buffer achado por uma lista, numa das posições de bloco.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Visto {
+    de: u64,
+    n: u64,
+    buffer: vk::Buffer,
+    vez: u64,
+}
+impl Visto {
+    /// Como `acha_buffer`, sem procurar de novo o que cai na mesma faixa.
+    /// `vez`: a de [`vez`], lida antes. `VODKA_AUD_BUFFER=0` sempre procura.
+    pub(crate) fn acha(&mut self, e: u64, vez: u64, procura: impl FnOnce(u64) -> Option<(vk::Buffer, u64, u64)>) -> Option<(vk::Buffer, u64, u64)> {
+        let em = e.wrapping_sub(self.de);
+        if self.vez == vez && em < self.n {
+            return Some((self.buffer, em, self.n - em));
+        }
+        let r = procura(e);
+        static GUARDA: OnceLock<bool> = OnceLock::new();
+        if let Some((buffer, em, resta)) = r && *GUARDA.get_or_init(|| std::env::var("VODKA_AUD_BUFFER").map_or(true, |v| v != "0")) {
+            *self = Visto { de: e - em, n: em + resta, buffer, vez };
+        }
+        r
     }
 }
 pub(crate) fn acha_buffer(e: u64) -> Option<(vk::Buffer, u64, u64)> {
@@ -155,5 +188,22 @@ impl Raiz {
             let faixa = if faixa[0].size == 0 { &[][..] } else { &faixa };
             Ok(b.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&conjuntos).push_constant_ranges(faixa), None)?)
         }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn o_ultimo_achado_vale_ate_um_buffer_sair() {
+        let mut v = Visto::default();
+        let b = vk::Buffer::from_raw(7);
+        assert_eq!(v.acha(1100, 0, |_| Some((b, 100, 900))), Some((b, 100, 900)));
+        assert_eq!(v.acha(1999, 0, |_| panic!("na faixa")), Some((b, 999, 1)));
+        assert_eq!(v.acha(2000, 0, |_| None), None);
+        assert_eq!(v.acha(999, 0, |_| None), None);
+        assert_eq!(v.acha(1100, 1, |_| None), None, "um buffer saiu");
     }
 }

@@ -209,7 +209,12 @@ fn workers() -> &'static Workers<Job> {
 /// CPU convolution of mono 1024-frame blocks with a partitioned
 /// frequency-domain impulse response.
 pub mod conv {
-    use std::sync::OnceLock;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::time::Instant;
+
+    use super::super::apu::hora_de_relatar;
 
     /// Frames in one block.
     pub const BLOCK: usize = 1024;
@@ -468,10 +473,11 @@ pub mod conv {
                     let mut ar = _mm256_loadu_ps(re.as_ptr().add(b));
                     let mut ai = _mm256_loadu_ps(im.as_ptr().add(b));
                     for &(x, h) in &pairs {
-                        let xr = _mm256_loadu_ps(x.re.as_ptr().add(b));
-                        let xi = _mm256_loadu_ps(x.im.as_ptr().add(b));
-                        let hr = _mm256_loadu_ps(h.re.as_ptr().add(b));
-                        let hi = _mm256_loadu_ps(h.im.as_ptr().add(b));
+                        let (x, h) = (x.lines.as_ptr().add(b / 8), h.lines.as_ptr().add(b / 8));
+                        let xr = _mm256_load_ps((&raw const (*x).re).cast());
+                        let xi = _mm256_load_ps((&raw const (*x).im).cast());
+                        let hr = _mm256_load_ps((&raw const (*h).re).cast());
+                        let hi = _mm256_load_ps((&raw const (*h).im).cast());
                         ar = _mm256_fmadd_ps(xr, hr, ar);
                         ar = _mm256_fnmadd_ps(xi, hi, ar);
                         ai = _mm256_fmadd_ps(xr, hi, ai);
@@ -518,24 +524,82 @@ pub mod conv {
         }
     }
 
+    /// Eight bins, on a cache line of their own: what is read together lies
+    /// together. As two arrays, a group of four pairs read sixteen streams at
+    /// nearly the same offset of their pages, which share few L1 sets.
+    #[derive(Clone, Copy)]
+    #[repr(C, align(64))]
+    struct Bins {
+        re: [f32; 8],
+        im: [f32; 8],
+    }
+
     #[derive(Clone)]
-    #[repr(align(32))]
     struct Spectrum {
-        re: [f32; BLOCK],
-        im: [f32; BLOCK],
+        lines: [Bins; BLOCK / 8],
         nonzero: bool,
     }
 
     impl Spectrum {
         const ZERO: Self = Self {
-            re: [0.0; BLOCK],
-            im: [0.0; BLOCK],
+            lines: [Bins { re: [0.0; 8], im: [0.0; 8] }; BLOCK / 8],
             nonzero: false,
         };
     }
 
+    /// Respostas criadas, repetidas, partições não mudas, as que terminam em
+    /// zeros exatos, grupos de 8 bins delas e os zerados no fim.
+    static CONTAS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    fn conta_resposta(bytes: &[f32], ir: &[Spectrum]) {
+        static VISTAS: Mutex<BTreeSet<[u8; 32]>> = Mutex::new(BTreeSet::new());
+        // SAFETY: os mesmos floats, lidos como bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), size_of_val(bytes)) };
+        let nova = VISTAS.lock().unwrap_or_else(|e| e.into_inner()).insert(*blake3::hash(bytes).as_bytes());
+        diagnostico::soma(&CONTAS[0], 1);
+        diagnostico::soma(&CONTAS[1], u64::from(!nova));
+        for part in ir.iter().filter(|p| p.nonzero) {
+            let zerados = part.lines.iter().rev().take_while(|l| l.re.iter().chain(&l.im).all(|&v| v == 0.0)).count();
+            diagnostico::soma(&CONTAS[2], 1);
+            diagnostico::soma(&CONTAS[3], u64::from(zerados != 0));
+            diagnostico::soma(&CONTAS[4], part.lines.len() as u64);
+            diagnostico::soma(&CONTAS[5], zerados as u64);
+        }
+    }
+
+    fn relata_respostas() {
+        static ULTIMO: Mutex<Option<Instant>> = Mutex::new(None);
+        let Ok(mut ultimo) = ULTIMO.try_lock() else { return };
+        if hora_de_relatar(&mut ultimo) {
+            let [criadas, repetidas, particoes, com_zeros, grupos, zerados] =
+                CONTAS.each_ref().map(|c| c.load(Ordering::Relaxed));
+            tracing::info!(criadas, repetidas, particoes, com_zeros, grupos, zerados, "reverberação: respostas ao impulso");
+        }
+    }
+
+    /// Responses in use, so streams given the same one read one copy.
+    static RESPOSTAS: Mutex<Vec<Weak<[Spectrum]>>> = Mutex::new(Vec::new());
+
+    fn partilhada(ir: Vec<Spectrum>) -> Arc<[Spectrum]> {
+        fn bytes(ir: &[Spectrum]) -> impl Iterator<Item = u32> + '_ {
+            ir.iter().flat_map(|p| p.lines.iter().flat_map(|l| l.re.iter().chain(&l.im))).map(|v| v.to_bits())
+        }
+        let mut vistas = RESPOSTAS.lock().unwrap_or_else(|e| e.into_inner());
+        vistas.retain(|v| v.strong_count() != 0);
+        if let Some(igual) = vistas
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|v| v.len() == ir.len() && bytes(v).eq(bytes(&ir)))
+        {
+            return igual;
+        }
+        let nova: Arc<[Spectrum]> = ir.into();
+        vistas.push(Arc::downgrade(&nova));
+        nova
+    }
+
     pub struct Convolver {
-        ir: Vec<Spectrum>,
+        ir: Arc<[Spectrum]>,
         ring: Vec<Spectrum>,
         ring_head: usize,
         active: Vec<(usize, usize)>,
@@ -557,13 +621,16 @@ pub mod conv {
             let mut ir = vec![Spectrum::ZERO; num_partitions];
             for (part, src) in ir.iter_mut().zip(ir_slice.chunks_exact(N)) {
                 for (b, bin) in src.chunks_exact(2).enumerate() {
-                    part.re[b] = bin[0];
-                    part.im[b] = bin[1];
+                    part.lines[b / 8].re[b % 8] = bin[0];
+                    part.lines[b / 8].im[b % 8] = bin[1];
                     part.nonzero |= bin[0] != 0.0 || bin[1] != 0.0;
                 }
             }
+            if diagnostico::ligado() {
+                conta_resposta(ir_slice, &ir);
+            }
             Some(Self {
-                ir,
+                ir: partilhada(ir),
                 ring: vec![Spectrum::ZERO; num_partitions],
                 ring_head: 0,
                 active: Vec::with_capacity(num_partitions),
@@ -581,14 +648,19 @@ pub mod conv {
             }
             for &(r, p) in &self.active {
                 let (x, h) = (&self.ring[r], &self.ir[p]);
-                for b in 0..BLOCK {
-                    self.fft_re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
-                    self.fft_im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
+                for (l, (x, h)) in x.lines.iter().zip(&h.lines).enumerate() {
+                    for i in 0..8 {
+                        self.fft_re[8 * l + i] += x.re[i] * h.re[i] - x.im[i] * h.im[i];
+                        self.fft_im[8 * l + i] += x.re[i] * h.im[i] + x.im[i] * h.re[i];
+                    }
                 }
             }
         }
 
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+            if diagnostico::ligado() {
+                relata_respostas();
+            }
             // A single NaN or infinity would contaminate every bin and stay
             // in the ring for the entire response (LarpCity #5132).
             let mut nonzero = false;
@@ -603,11 +675,12 @@ pub mod conv {
                 self.fft_re[BLOCK..].fill(0.0);
                 self.fft_im.fill(0.0);
                 fft(&mut self.fft_re, &mut self.fft_im, false, self.kernels);
-                slot.re.copy_from_slice(&self.fft_re[..BLOCK]);
-                slot.im.copy_from_slice(&self.fft_im[..BLOCK]);
+                let (re, im) = (self.fft_re.as_chunks().0, self.fft_im.as_chunks().0);
+                for (line, (&re, &im)) in slot.lines.iter_mut().zip(re.iter().zip(im)) {
+                    *line = Bins { re, im };
+                }
             } else {
-                slot.re.fill(0.0);
-                slot.im.fill(0.0);
+                slot.lines = Spectrum::ZERO.lines;
             }
 
             // Even a silent block advances the ring. Older spectra may
@@ -694,7 +767,42 @@ pub mod conv {
                     assert!(output[..BLOCK].iter().all(|&v| v == 0.0));
                 }
             }
-            assert!(c.ring[0].re.iter().chain(&c.ring[0].im).all(|&v| v == 0.0));
+            assert!(c.ring[0].lines.iter().all(|l| l.re.iter().chain(&l.im).all(|&v| v == 0.0)));
+        }
+    }
+
+    /// The sums are bit for bit those of one fused step after another, in
+    /// the order of the pairs, whatever way the spectra lie in memory.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_sums_do_not_depend_on_how_the_spectra_lie() {
+        let fast = DspKernels::select(None);
+        if !fast.avx2_fma {
+            return;
+        }
+        let mut seed = 23;
+        for count in [1, 3, 4, 9] {
+            let mut plane = || (0..count * BLOCK).map(|_| noise(&mut seed)).collect::<Vec<f32>>();
+            let [xr, xi, hr, hi] = [plane(), plane(), plane(), plane()];
+            let ir: Vec<f32> = hr.iter().zip(&hi).flat_map(|(&r, &i)| [r, i]).collect();
+            let mut c = Convolver::new(&ir).unwrap();
+            c.kernels = fast;
+            for (i, (&re, &im)) in xr.iter().zip(&xi).enumerate() {
+                let line = &mut c.ring[i / BLOCK].lines[i % BLOCK / 8];
+                (line.re[i % 8], line.im[i % 8]) = (re, im);
+            }
+            c.active = (0..count).map(|p| (p, p)).collect();
+            c.accumulate();
+            for b in 0..BLOCK {
+                let (mut re, mut im) = (0.0f32, 0.0f32);
+                for i in (b..count * BLOCK).step_by(BLOCK) {
+                    re = xr[i].mul_add(hr[i], re);
+                    re = (-xi[i]).mul_add(hi[i], re);
+                    im = xr[i].mul_add(hi[i], im);
+                    im = xi[i].mul_add(hr[i], im);
+                }
+                assert_eq!((c.fft_re[b].to_bits(), c.fft_im[b].to_bits()), (re.to_bits(), im.to_bits()), "{count} {b}");
+            }
         }
     }
 

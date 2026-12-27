@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -244,7 +244,7 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
 
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
     let fallback = || {
-        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        diagnostico::soma(&FALLBACKS, 1);
         type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
         // SAFETY: the installed detour saved the original with this ABI.
         let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
@@ -275,7 +275,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         return fallback();
     }
     if fence_reached(observed, expected) {
-        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        diagnostico::soma(&FAST_HITS, 1);
         return;
     }
     for _ in 0..64 {
@@ -285,7 +285,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return fallback();
         }
         if fence_reached(observed, expected) {
-            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            diagnostico::soma(&SPIN_HITS, 1);
             return;
         }
     }
@@ -306,23 +306,25 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         if fence_reached(observed, expected) {
             #[cfg(feature = "diagnostics")]
             finish_wait();
-            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
-            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
-            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
-                tracing::info!(
-                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
-                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
-                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
-                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
-                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
-                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
-                    "hook: title fence wait counters"
-                );
+            if diagnostico::ligado() {
+                let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+                let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+                if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
+                    tracing::info!(
+                        fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                        spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                        wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                        timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                        timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                        fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                        "hook: title fence wait counters"
+                    );
+                }
             }
             return;
         }
         if !woken {
-            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            diagnostico::soma(&TIMEOUTS, 1);
         }
     }
 }
@@ -829,8 +831,23 @@ unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (usize, usize)
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks: Vec<_> = unsafe { physical_chunks(map) }.collect();
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    let mut chunks = unsafe { physical_chunks(map) };
+    // A map of few chunks, the rule, is told from the stack.
+    let mut few = [(0, 0); 16];
+    let mut count = 0;
+    while count < few.len()
+        && let Some(chunk) = chunks.next()
+    {
+        few[count] = chunk;
+        count += 1;
+    }
+    match chunks.next() {
+        None => larp_hle::streamed::placed(pager_windows(), &few[..count]),
+        Some(next) => {
+            let all: Vec<_> = few.into_iter().chain([next]).chain(chunks).collect();
+            larp_hle::streamed::placed(pager_windows(), &all);
+        }
+    }
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -849,7 +866,9 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
             larp_hle::streamed::Release::Chunk,
         );
     }
-    original(address, size, is_physical)
+    let result = original(address, size, is_physical);
+    larp_hle::streamed::release_done();
+    result
 }
 
 /// In place of `xmem_resource_map_release_q(manager, map)`: the map's
@@ -1393,11 +1412,21 @@ static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 
 #[repr(align(64))]
 struct BlockGate(std::sync::RwLock<()>);
 
+/// `VODKA_AUD_12_2` (on unless "0"): a bind of a written table takes no
+/// lock while no setter of its stripe is in flight.
+fn lockless_binds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_AUD_12_2").is_none_or(|v| v != "0"))
+}
+
 struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
     writer: std::sync::Mutex<()>,
     blocks: [BlockGate; 64],
+    /// Setters inside each stripe: raised under its write lock before the
+    /// title's function, lowered (`Release`) after it returns.
+    busy: [AtomicU32; 64],
 }
 
 static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
@@ -1411,6 +1440,7 @@ impl GlobalTableGate {
         Self {
             writer: std::sync::Mutex::new(()),
             blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+            busy: [const { AtomicU32::new(0) }; 64],
         }
     }
 
@@ -1428,6 +1458,18 @@ impl GlobalTableGate {
         let inside = GLOBAL_TABLE_INSIDE.get();
         if inside & bit != 0 {
             return bind();
+        }
+        // No lock, and no write to a shared line: the byte first, then the
+        // stripe's count. A setter raises the count before the function that
+        // stores the byte, so a byte seen set comes with the count raised
+        // (x86-64 keeps a thread's stores in order, and its loads), or
+        // lowered again, which publishes the table. Between frames the title
+        // clears the byte with recording drained, so no setter is inside.
+        if lockless_binds() && written() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.busy[stripe].load(Ordering::Acquire) == 0 {
+                return bind();
+            }
         }
         // A setter can set the byte before returning. Its write unlock
         // publishes the table to this read lock. Never cache a
@@ -1452,7 +1494,9 @@ impl GlobalTableGate {
         let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
         let drained = writer.as_ref().map(|_| drain());
         GLOBAL_TABLE_INSIDE.set(inside | bit);
+        self.busy[stripe].fetch_add(1, Ordering::SeqCst);
         let result = bind();
+        self.busy[stripe].fetch_sub(1, Ordering::Release);
         GLOBAL_TABLE_INSIDE.set(inside);
         drop(drained);
         drop(exclusive);
@@ -1565,6 +1609,27 @@ mod global_table_tests {
         });
         assert_eq!(failures.load(Ordering::Relaxed), 0);
         assert_eq!(drains.load(Ordering::Relaxed), 128);
+    }
+
+    #[test]
+    fn a_byte_set_inside_its_setter_holds_the_other_binder_until_it_returns() {
+        let gate = GlobalTableGate::new();
+        let written = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        let inside = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gate.bind(7, || written.load(Ordering::Relaxed), || (), || {
+                    written.store(true, Ordering::Relaxed);
+                    inside.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    done.store(true, Ordering::Relaxed);
+                });
+            });
+            inside.wait();
+            gate.bind(7, || written.load(Ordering::Relaxed), || (), || assert!(done.load(Ordering::Relaxed)));
+        });
+        assert_eq!(gate.busy[7].load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1823,7 +1888,10 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
         unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
     // SAFETY: the lock the title passed, alive for this call.
     let l = unsafe { lock_at(lock) };
-    larp_hle::wcheap::unlocking(l);
+    if let Some(ram) = larp_hle::wcheap::unlocking(l) {
+        // SAFETY: as above, its pointer.
+        unsafe { lock.cast::<usize>().write_unaligned(ram) };
+    }
     larp_hle::texevents::unlocking(Some(l.mode));
     let result = original(lock);
     larp_hle::texevents::unlocking(None);
@@ -3095,18 +3163,21 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         larp_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
-    let mut present = Vec::with_capacity(planes);
-    for plane in 0..planes {
+    // The builds' tables give 5 planes.
+    let mut present = [(0u32, 0usize); 8];
+    let mut there = 0;
+    for plane in 0..planes.min(present.len()) {
         // SAFETY: as above: the set's planes, 16 bytes each.
         let (buffer, allocate) = unsafe {
             let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
             (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
         };
         if allocate != 0 && buffer != 0 {
-            present.push((plane as u32, buffer as usize));
+            present[there] = (plane as u32, buffer as usize);
+            there += 1;
         }
     }
-    larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
+    larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present[..there]);
     result
 }
 

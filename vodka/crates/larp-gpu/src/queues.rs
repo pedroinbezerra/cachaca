@@ -217,6 +217,7 @@ pub(crate) const SEND_READBACK: usize = 0;
 pub(crate) const SEND_EVENT_TEXTURES: usize = 1;
 pub(crate) const SEND_MIP_HANDLES: usize = 2;
 pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) const SEND_COPIES: usize = 4;
 pub(crate) const SEND_TILES: usize = 5;
 
@@ -242,6 +243,7 @@ static REPEATS: [[std::sync::atomic::AtomicU64; 3]; 2] = [const { [const { std::
 /// A title list is submitted to host queue `queue` again with no reset
 /// since; whether it holds a wait for earlier work, and whether its first
 /// submission did other work (diagnostics).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn repeated(queue: usize, syncs: bool, worked: bool) {
     #[cfg(feature = "diagnostics")]
     for (i, on) in [true, syncs, worked].into_iter().enumerate() {
@@ -329,6 +331,7 @@ pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
 
 /// The graphics queue was told to wait for [`WHY_UNTOLD`] by a send of the
 /// layer's of `kind` (a `SEND_` place; diagnostics).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn untold_send(kind: usize) {
     #[cfg(feature = "diagnostics")]
     UNTOLD_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

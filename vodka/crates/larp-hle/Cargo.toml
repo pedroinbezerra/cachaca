@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 larp-core.workspace = true
+# A chave do modo de desenvolvedor (fora do Cargo.toml de cima, que faz parte da identidade do cache de shaders).
+diagnostico = { path = "../../../diagnostico" }
 larp-gpu.workspace = true
 larp-loader.workspace = true
 larp-pe.workspace = true

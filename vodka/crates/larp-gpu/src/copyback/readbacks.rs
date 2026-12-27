@@ -79,6 +79,23 @@ fn seqlock_rejects_a_sample_taken_before_a_landing_or_upload() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn kept_bytes_tell_a_cpu_write() {
+    let mut bytes = vec![0x11u8; 64];
+    let start = bytes.as_ptr() as usize;
+    created(start, bytes.len(), true);
+    let rb = at(start).unwrap();
+    assert!(released(start));
+
+    keep_title(&rb, &mut rb.kept.lock().unwrap());
+    assert_eq!(unchanged_bytes(&rb), Some(true));
+    bytes.as_mut_slice()[63] = 0x22;
+    assert_eq!(unchanged_bytes(&rb), Some(false));
+    rb.begin_land();
+    assert_eq!(unchanged_bytes(&rb), None);
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -112,6 +129,9 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// [`compare_bytes`]: those bytes themselves in the hash's place; empty
+    /// before they are known. Locked only with `hash` held.
+    kept: Mutex<Vec<u8>>,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -344,6 +364,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        kept: Mutex::default(),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -362,7 +383,11 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     // What the layer leaves there to begin with is what the creation left:
     // a lock closed before the card copy is made (the title's forced reads)
     // is then judged against it, not taken for a CPU write.
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    if compare_bytes() {
+        keep_title(&rb, &mut rb.kept.lock().unwrap_or_else(|e| e.into_inner()));
+    } else {
+        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    }
     let end = start + len;
     let mut map = objects_mut();
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
@@ -592,6 +617,49 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     })
 }
 
+/// `VODKA_AUD_READBACK_BYTES=1` (off by default: a second copy of each
+/// readback object in RAM): the bytes left there are kept and compared, in
+/// place of two cryptographic hashes a cycle. Never in diagnostics builds,
+/// whose check works from the hash.
+fn compare_bytes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(not(feature = "diagnostics")) && std::env::var("VODKA_AUD_READBACK_BYTES").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// `kept` is the object's whole title memory now, or empty if not readable.
+fn keep_title(rb: &Readback, kept: &mut Vec<u8>) {
+    kept.resize(rb.len, 0);
+    if !crate::host::read_title(rb.start as *const u8, kept) {
+        kept.clear();
+    }
+}
+
+/// [`Readback::compare_seqlocked`] against the bytes kept: whether title
+/// memory is as the layer last left it; `None` if not judged.
+fn unchanged_bytes(rb: &Readback) -> Option<bool> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with_borrow_mut(|s| {
+        let seq = rb.seq.load(Ordering::Acquire);
+        if seq % 2 != 0 {
+            return None;
+        }
+        s.resize(rb.len, 0);
+        if !crate::host::read_title(rb.start as *const u8, s) {
+            return None;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let _slot = rb.hash.lock().unwrap_or_else(|e| e.into_inner());
+        if rb.seq.load(Ordering::Acquire) != seq {
+            return None;
+        }
+        Some(*rb.kept.lock().unwrap_or_else(|e| e.into_inner()) == *s)
+    })
+}
+
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
@@ -634,6 +702,32 @@ pub(crate) fn land(backs: Vec<Back>) {
                 crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
             });
         }
+        if compare_bytes() {
+            // Only what landed is taken, once a whole copy is kept.
+            {
+                let _slot = rb.hash.lock().unwrap_or_else(|e| e.into_inner());
+                let mut kept = rb.kept.lock().unwrap_or_else(|e| e.into_inner());
+                let whole = c.ranges.as_slice() == [(0, rb.len)];
+                if whole {
+                    kept.resize(rb.len, 0);
+                }
+                if kept.len() == rb.len {
+                    for &(from, to) in &c.ranges {
+                        // SAFETY: this interval lies in the mapped range and was copied by the GPU.
+                        kept[from..to].copy_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(from).cast_const(), to - from) });
+                    }
+                } else {
+                    keep_title(rb, &mut kept);
+                }
+            }
+            // SAFETY: mapped above; nothing written.
+            unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
+            rb.finish_land(None);
+            rb.landed_sent.store(back.frame + 1, Relaxed);
+            add(LANDED, 1);
+            add(LANDED_BYTES, c.bytes());
+            continue;
+        }
         // When the landing overwrote the entire object, hash the mapped
         // read-back buffer directly instead of re-reading title memory through
         // `title_hash` + `SCRATCH`.
@@ -657,6 +751,14 @@ pub(crate) fn land(backs: Vec<Back>) {
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
 pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
+    if compare_bytes() {
+        let _slot = rb.hash.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = rb.kept.lock().unwrap_or_else(|e| e.into_inner());
+        kept.clear();
+        kept.extend_from_slice(bytes);
+        rb.seq.fetch_add(2, Ordering::Release);
+        return;
+    }
     rb.finish_upload(*blake3::hash(bytes).as_bytes());
 }
 
@@ -714,16 +816,25 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
+    let unchanged = if compare_bytes() {
+        unchanged_bytes(rb)
+    } else {
+        match rb.compare_seqlocked(|| title_hash(rb)) {
+            Compared::NotJudged => None,
+            Compared::Equal(_, _) => Some(true),
+            Compared::Different { .. } => Some(false),
+        }
+    };
+    match unchanged {
+        None => {
             add(CLOSE_NOT_JUDGED, 1);
             return;
         }
-        Compared::Equal(_, _) => {
+        Some(true) => {
             add(CLOSE_UNCHANGED, 1);
             return;
         }
-        Compared::Different { .. } => {}
+        Some(false) => {}
     }
     add(CPU_WRITES, 1);
     add(CPU_WRITE_BYTES, rb.len as u64);

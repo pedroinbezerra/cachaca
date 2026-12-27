@@ -174,7 +174,7 @@ fn exercise_remapping() {
     {
         // Only a whole SEC_COMMIT allocation starts with every bit set.
         let table = physical();
-        let section = &table.pages[&pages[0]].section;
+        let section = &table.pages.find(pages[0]).unwrap().0.section;
         assert!(!section.4 && section.1[0].load(Acquire) == u64::MAX, "wrong section path");
     }
     let last = base + (PAGES - 1) * PAGE;

@@ -55,7 +55,7 @@
 //! difference is a write with no event.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, RwLock};
 
 /// Every creation seen in the two heaps and the misses named by them.
@@ -160,6 +160,8 @@ pub(crate) struct Object {
     left: AtomicU8,
     /// Write locks open on it now.
     open: AtomicU32,
+    /// Heaps whose slots read a copy of it.
+    em_vagas: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
     /// Registered by the API's creation inside the title's call.
@@ -168,6 +170,8 @@ pub(crate) struct Object {
     /// allocated by the creation: its release is seen at `gbuf_release`,
     /// which names it, not at `gbuf_release_parts`.
     borrowed: bool,
+    /// Whether the title writes it straight into card memory.
+    pub(crate) na_placa: crate::naplaca::Estado,
     /// Its copy was made (its first use).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     used: AtomicBool,
@@ -202,9 +206,11 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
+            em_vagas: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
             borrowed,
+            na_placa: Default::default(),
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
@@ -218,6 +224,10 @@ impl Object {
         self.left.load(Relaxed) == 0
     }
 
+    pub(crate) fn locks_open(&self) -> u32 {
+        self.open.load(Relaxed)
+    }
+
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
         self.open.load(Relaxed) > 0
@@ -228,6 +238,8 @@ impl Object {
     /// made again at their next use (`crate::descriptor::stage`), whose
     /// lookup gives them its mirrored copy.
     pub(crate) fn leave(&self, why: Leave) {
+        // Its readers from here on read title memory.
+        crate::naplaca::barra(self);
         if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
             return;
         }
@@ -424,6 +436,10 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
+    // (Most buffers released are no object: seen without the write lock.)
+    if objects().get(&start).is_none_or(|o| o.borrowed) {
+        return None;
+    }
     let mut map = objects_mut();
     if map.get(&start).is_none_or(|o| o.borrowed) {
         return None;
@@ -439,6 +455,9 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
 /// (returned).
 pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
+        return None;
+    }
+    if !objects().get(&start).is_some_and(|o| o.borrowed) {
         return None;
     }
     let mut map = objects_mut();
@@ -466,6 +485,13 @@ pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
     }
     let map = objects();
     map.range(..=address).next_back().map(|(_, o)| o).filter(|o| address < o.start + o.len).cloned()
+}
+
+/// The objects sharing a byte with `[at, at + len)`, without those
+/// `crate::naplaca` has barred from the card, for good: nothing is left to do
+/// with them.
+pub(crate) fn over_unbarred(at: usize, len: usize) -> Vec<Arc<Object>> {
+    meeting(&objects(), at, at.saturating_add(len)).filter(|o| !o.na_placa.barrado()).cloned().collect()
 }
 
 /// Whether all of `[at, at + len)` lies in one object of the class.
@@ -511,10 +537,71 @@ pub(crate) fn destination(at: usize, len: usize) {
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+/// Of the objects whose copies slots of a view heap read, those a write lock
+/// is open on, by address. A pass of the heap asks these and not thousands
+/// of copies for their objects. A title thread that locks an object of no
+/// slot comes by here without a lock. One may be told that is not so any
+/// more: the pass asks the object itself ([`Object::lock_open`]).
+#[repr(align(64))]
+struct Abertos(std::sync::Mutex<crate::host::FastSet<usize>>);
+
+static ABERTOS: std::sync::LazyLock<[Abertos; 64]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| Abertos(Default::default())));
+
+fn abertos_de(object: &Object) -> std::sync::MutexGuard<'static, crate::host::FastSet<usize>> {
+    let share = (std::ptr::from_ref(object) as u64 >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58;
+    ABERTOS[share as usize].0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tells [`ABERTOS`] what `object` is now. Asked after its count of locks or
+/// of slots changed (both in one order for all threads): of two threads
+/// changing one each, the later to ask sees both.
+fn anota_aberto(object: &Object) {
+    let mut share = abertos_de(object);
+    let at = std::ptr::from_ref(object) as usize;
+    if object.open.load(SeqCst) > 0 && object.em_vagas.load(SeqCst) > 0 {
+        share.insert(at);
+    } else {
+        share.remove(&at);
+    }
+}
+
+/// A copy of `object` came to be read by slots of a heap.
+pub(crate) fn entra_em_vaga(object: &Object) {
+    if object.em_vagas.fetch_add(1, SeqCst) == 0 && object.open.load(SeqCst) > 0 {
+        anota_aberto(object);
+    }
+}
+
+/// None of a heap's slots reads a copy of `object` any more.
+pub(crate) fn sai_de_vaga(object: &Object) {
+    if object.em_vagas.fetch_sub(1, SeqCst) == 1 {
+        anota_aberto(object);
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        if *self.open.get_mut() > 0 {
+            abertos_de(self).remove(&(std::ptr::from_ref(self) as usize));
+        }
+    }
+}
+
+/// Puts the addresses of [`ABERTOS`] in `out`.
+pub(crate) fn abertos(out: &mut Vec<usize>) {
+    out.clear();
+    for share in ABERTOS.iter() {
+        out.extend(share.0.lock().unwrap_or_else(|e| e.into_inner()).iter());
+    }
+}
+
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
-    object.open.fetch_add(1, Relaxed);
+    if object.open.fetch_add(1, SeqCst) == 0 && object.em_vagas.load(SeqCst) > 0 {
+        anota_aberto(object);
+    }
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     if cfg!(feature = "diagnostics") {
         object.events.fetch_add(1, Relaxed);
@@ -536,7 +623,11 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let was = object.open.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+    if was == Ok(1) && object.em_vagas.load(SeqCst) > 0 {
+        anota_aberto(object);
+    }
+    let seen = was.is_ok();
     if cfg!(feature = "diagnostics") {
         object.events.fetch_add(1, Relaxed);
     }
@@ -1110,4 +1201,55 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod abertos_tests {
+    use super::*;
+
+    #[test]
+    fn an_object_is_among_the_open_while_a_lock_is_and_not_after_it_is_gone() {
+        let new = || Object::new(0x10000, 65536, 0, 0, Heap::Coherent, false, false);
+        let has = |o: &Arc<Object>| {
+            let mut out = vec![1, 2, 3];
+            abertos(&mut out);
+            out.contains(&(Arc::as_ptr(o) as usize))
+        };
+        let a = new();
+        lock_opened(&a);
+        assert!(!has(&a), "no slot reads it");
+        entra_em_vaga(&a);
+        assert!(has(&a));
+        sai_de_vaga(&a);
+        assert!(!has(&a));
+        lock_closing(&a);
+        entra_em_vaga(&a);
+        assert!(!has(&a));
+        lock_opened(&a);
+        lock_opened(&a);
+        assert!(has(&a));
+        lock_closing(&a);
+        assert!(has(&a));
+        lock_closing(&a);
+        assert!(!has(&a) && !lock_closing(&a) && !has(&a));
+        let b = new();
+        entra_em_vaga(&b);
+        lock_opened(&b);
+        let at = Arc::as_ptr(&b) as usize;
+        assert!(has(&b));
+        drop(b);
+        let mut out = Vec::new();
+        abertos(&mut out);
+        assert!(!out.contains(&at));
+        let many: Vec<_> = (0..500).map(|_| new()).collect();
+        std::thread::scope(|s| {
+            for part in many.chunks(125) {
+                s.spawn(move || part.iter().for_each(|o| lock_opened(o)));
+                s.spawn(move || part.iter().for_each(|o| entra_em_vaga(o)));
+            }
+        });
+        assert!(many.iter().all(has));
+        many.iter().for_each(|o| assert!(lock_closing(o)));
+        assert!(!many.iter().any(has));
+    }
 }

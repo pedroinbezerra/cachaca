@@ -2113,6 +2113,15 @@ impl Module {
         if passes & DEAD != 0 {
             self.relax_class_products();
         }
+        // The pressure the profile goes by is that of the code that stays: dead instructions
+        // would count their operands as live across blocks.
+        if profile == crate::emit::by_hash::OptProfile::Auto
+            && passes & DEAD != 0
+            && !self.blocks.is_empty()
+            && crate::emit::key::audit(crate::emit::key::Audit::A14B2)
+        {
+            self.drop_dead();
+        }
         let cfg = self.opt_config_for(passes, profile);
         let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
@@ -2281,7 +2290,7 @@ impl Module {
             static FORWARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if self.abi_wide()
                 && *FORWARD.get_or_init(|| crate::emit::lower::env_switch_on("LARP_FORWARD_RAW_LANES"))
-                && self.forward_raw_lanes()
+                && self.forward_raw_lanes(cfg.dom_loads)
             {
                 self.drop_dead();
             }
@@ -4791,6 +4800,20 @@ impl Module {
                 }
                 None
             }
+            // An even value is never an odd one: `(address & 3) == 3` of a 16-bit access at
+            // an address known to be even, and with it the second dword's read.
+            Op::Cmp(pred::EQ, a, b) => {
+                let (x, k) = self
+                    .int_k(b)
+                    .map(|(_, k)| (a, k))
+                    .or_else(|| self.int_k(a).map(|(_, k)| (b, k)))?;
+                let even = match self.op_of(x) {
+                    Some(&Op::Bin(Bin::And, y, m)) if self.int_k(m).is_some() => y,
+                    Some(&Op::Bin(Bin::And, m, y)) if self.int_k(m).is_some() => y,
+                    _ => x,
+                };
+                (k & 1 == 1 && self.low_bits_zero(even, 1, 6)).then(|| self.bool(false))
+            }
             Op::Call(..) => {
                 if let Some(sum) = self.nonwrapping_max_sum(&inst.op) {
                     return Some(sum);
@@ -6236,11 +6259,20 @@ impl Module {
                     .body
                     .iter()
                     .rev()
-                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .find(|&&i| self.cuts_buffer_reads(effects, i))
                     .map_or(entry[b], |&i| n + i as usize),
             );
         }
         entry
+    }
+
+    /// Whether a read of a buffer after `i` may give another value than one before it: a
+    /// write, unless it is one that cannot reach a buffer ([`Self::may_change_buffers`]: a
+    /// store to group or local memory, a texture store, a stage output).
+    fn cuts_buffer_reads(&self, effects: &[Effect], i: u32) -> bool {
+        self.class(effects, i) == Effect::Writes
+            && (self.may_change_buffers(i)
+                || !crate::emit::key::audit(crate::emit::key::Audit::A14B7))
     }
 
     fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
@@ -6358,7 +6390,35 @@ impl Module {
     fn userdata_row(&self, v: V) -> bool {
         matches!(self.call_args(v, "dx.op.cbufferLoadLegacy.i32"), Some([_, h, row])
             if self.singleton_binding(*h) == Some((0, u64::from(USER_DATA_SPACE), 2))
-                && self.int_k(*row).is_some())
+                && (self.int_k(*row).is_some() || self.row_with_host_zero(*row)))
+    }
+
+    /// A literal row plus the user-data dword the host sets to 0 (`USER_ZERO`): a row as
+    /// fixed as the literal, which the driver alone is not to know.
+    fn row_with_host_zero(&self, row: V) -> bool {
+        let Some((zero_row, zero_column)) = self.user_zero else {
+            return false;
+        };
+        if !crate::emit::key::audit(crate::emit::key::Audit::A14A1) {
+            return false;
+        }
+        let Some(&Op::Bin(Bin::Add, a, b)) = self.op_of(row) else {
+            return false;
+        };
+        let zero = if self.int_k(a).is_some() {
+            b
+        } else if self.int_k(b).is_some() {
+            a
+        } else {
+            return false;
+        };
+        let Some(&Op::Extract(load, column)) = self.op_of(zero) else {
+            return false;
+        };
+        column == zero_column
+            && matches!(self.call_args(load, "dx.op.cbufferLoadLegacy.i32"), Some([_, h, at])
+                if self.singleton_binding(*h) == Some((0, u64::from(USER_DATA_SPACE), 2))
+                    && self.int_k(*at).is_some_and(|(_, at)| at == u64::from(zero_row)))
     }
 
     /// A literal slot of a table whose start the host supplied in b0.
@@ -6952,7 +7012,7 @@ impl Module {
                             width = 0;
                         }
                     }
-                } else if self.class(&effects, i) == Effect::Writes {
+                } else if self.cuts_buffer_reads(&effects, i) {
                     // Even an SRV may alias a writable view. Stop at writes
                     // and barriers without needing an alias analysis.
                     self.widen_raw_reads(&mut pending, &mut lanes);
@@ -7094,6 +7154,8 @@ impl Module {
         let mut dom_loads_undo: Vec<Key> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
+        // Those of raw buffer SRVs, since its last store that can reach a buffer.
+        let mut buffer_read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
@@ -7150,6 +7212,7 @@ impl Module {
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             local_known.clear();
             read.clear();
+            buffer_read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
@@ -7311,7 +7374,12 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    if let Lookup::Hit(first) = read.get_or_insert(&ctx, i)
+                    let table = if class == Effect::Reads && self.raw_srv_load(i).is_some() {
+                        &mut buffer_read
+                    } else {
+                        &mut read
+                    };
+                    if let Lookup::Hit(first) = table.get_or_insert(&ctx, i)
                         && !kinds_apart(&index_kinds, i, first)
                     {
                         if let V::Inst(f) = first {
@@ -7323,8 +7391,11 @@ impl Module {
                     }
                 }
                 if class == Effect::Writes {
-                    region = self.blocks.len() + i as usize;
                     read.clear();
+                    if self.cuts_buffer_reads(&effects, i) {
+                        region = self.blocks.len() + i as usize;
+                        buffer_read.clear();
+                    }
                 }
                 kept.push(i);
             }
@@ -8695,32 +8766,43 @@ impl Module {
         let mut repl = vec![None; self.insts.len()];
         let mut seen = FxHashMap::default();
         let mut changed = false;
+        // Past the parent too, up the chain of blocks with one way in, over a wider window.
+        let chain = crate::emit::key::audit(crate::emit::key::Audit::A14B8);
+        let window = if chain { 64 } else { 32 };
         for &b in &tree.order {
-            let &[parent] = tree.preds[b].as_slice() else {
-                continue;
-            };
-            if parent == b || tree.idom[b] != parent {
-                continue;
-            }
             seen.clear();
-            for (dist, &id) in self.blocks[parent].body.iter().rev().take(32).enumerate() {
-                if self.class(&effects, id) == Effect::Writes {
+            let (mut at, mut dist) = (b, 0);
+            'up: while dist < window {
+                let &[parent] = tree.preds[at].as_slice() else {
+                    break;
+                };
+                if parent == at || tree.idom[at] != parent {
                     break;
                 }
-                if let Some((f, args)) = self.material_read(id) {
-                    seen.entry((f, args.to_vec())).or_insert((id, dist));
+                for &id in self.blocks[parent].body.iter().rev().take(window - dist) {
+                    if self.class(&effects, id) == Effect::Writes {
+                        break 'up;
+                    }
+                    if let Some((f, args)) = self.material_read(id) {
+                        seen.entry((f, args.to_vec())).or_insert((id, dist));
+                    }
+                    dist += 1;
                 }
+                if !chain {
+                    break;
+                }
+                at = parent;
             }
             if seen.is_empty() {
                 continue;
             }
-            for (pos, &id) in self.blocks[b].body.iter().take(32).enumerate() {
+            for (pos, &id) in self.blocks[b].body.iter().take(window).enumerate() {
                 if self.class(&effects, id) == Effect::Writes {
                     break;
                 }
                 if let Some((f, args)) = self.material_read(id)
                     && let Some(&(first, dist)) = seen.get(&(f, args.to_vec()))
-                    && dist + pos < 32
+                    && dist + pos < window
                 {
                     repl[id as usize] = Some(V::Inst(first));
                     changed = true;
@@ -8734,15 +8816,34 @@ impl Module {
 
     // Forward overlapping scalar/short reads out of an existing vector
     // without moving or widening either address.
-    fn forward_raw_lanes(&mut self) -> bool {
+    fn forward_raw_lanes(&mut self, across: bool) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
         let effects = self.effects();
+        // `across`: also out of a vector in a dominating block, in one stretch of memory no
+        // write to a buffer cuts.
+        let across = across && crate::emit::key::audit(crate::emit::key::Audit::A14B4);
+        let tree = self.dominator_tree();
+        let regions = self.memory_regions(&tree, &effects);
+        // Instructions before each block along its dominators, for the distance.
+        let mut base = vec![0; self.blocks.len()];
+        for &b in &tree.order {
+            let up = tree.idom[b];
+            if up != b && up < base.len() {
+                base[b] = base[up] + self.blocks[up].body.len();
+            }
+        }
         let mut lanes = FxHashMap::default();
         let mut forward = FxHashMap::default();
-        for block in &self.blocks {
-            lanes.clear();
-            for (pos, &id) in block.body.iter().enumerate() {
-                if self.class(&effects, id) == Effect::Writes {
-                    lanes.clear();
+        for &b in &tree.order {
+            if !across {
+                lanes.clear();
+            }
+            let mut region = regions[b];
+            for (at, &id) in self.blocks[b].body.iter().enumerate() {
+                if self.cuts_buffer_reads(&effects, id) {
+                    region = self.blocks.len() + id as usize;
                     continue;
                 }
                 let Some((f, args, width)) = self.raw_read_args(V::Inst(id)) else {
@@ -8758,17 +8859,19 @@ impl Module {
                     continue;
                 }
                 terms.sort_unstable();
+                let pos = base[b] + at;
                 for lane in 0..width {
                     let Some(byte) = start.checked_add(4 * lane) else {
                         break;
                     };
-                    let key = (f, args[1], terms.clone(), byte);
-                    if let Some(&(prior, component, at)) = lanes.get(&key)
-                        && pos - at <= 48
+                    let key = (f, args[1], terms.clone(), byte, region);
+                    if let Some(&(prior, component, from, block)) = lanes.get(&key)
+                        && Self::dominates(&tree.idom, block, b)
+                        && pos - from <= 48
                     {
                         forward.insert((id, lane), (prior, component));
                     } else if width > 1 {
-                        lanes.insert(key, (id, lane, pos));
+                        lanes.insert(key, (id, lane, pos, b));
                     }
                 }
             }
@@ -11040,6 +11143,22 @@ impl Module {
                     .copied()
                     .filter(|&b| in_loop[b])
                     .collect();
+                // A read of a raw buffer SRV in the header, which every pass runs, is as
+                // fixed as the loop's other constants where the program writes no buffer and
+                // the loop meets no barrier or atomic.
+                let reads_fixed = !high_pressure
+                    && crate::emit::key::audit(crate::emit::key::Audit::A14B6)
+                    && !self.stores_to_buffers()
+                    && !loop_blocks.iter().any(|&b| {
+                        self.blocks[b].body.iter().any(|&i| match &self.insts[i as usize].op {
+                            Op::Call(f, _) => {
+                                let name = self.funcs[*f as usize].name.as_str();
+                                name.starts_with("dx.op.barrier") || name.starts_with("dx.op.atomic")
+                            }
+                            Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                            _ => false,
+                        })
+                    });
                 let mut hoisted = Vec::new();
                 const MAX_HIGH_PRESSURE_HOIST: usize = 12;
                 for &b in &loop_blocks {
@@ -11066,6 +11185,7 @@ impl Module {
                             }
                         } else {
                             self.is_hoistable_pure(&effects, id, in_header)
+                                || reads_fixed && in_header && self.raw_srv_load(id).is_some()
                         };
                         if allow
                             && self.operands_outside_loop(
@@ -14748,7 +14868,13 @@ mod tests {
 
             s.m.optimise(LOADS);
 
-            assert_eq!(calls(&s.m, b, "dx.op.rawBufferLoad.f32"), [first, second]);
+            // A store to group memory reaches no buffer (`cuts_buffer_reads`).
+            let kept = if hazard == 0 && crate::emit::key::audit(crate::emit::key::Audit::A14B7) {
+                vec![first]
+            } else {
+                vec![first, second]
+            };
+            assert_eq!(calls(&s.m, b, "dx.op.rawBufferLoad.f32"), kept);
         }
     }
 
@@ -19402,5 +19528,36 @@ mod pr3145_tests {
             .collect();
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn an_even_value_is_never_odd() {
+        for (mask, k, shl, folds) in [(3, 3, 1, true), (3, 2, 1, false), (3, 3, 0, false)] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let p = s.m.global("at", s.t.i32, 3);
+            let at = s.m.load(b, p);
+            let shl = s.m.i32(shl);
+            let at = s.m.bin(b, Bin::Shl, at, shl);
+            let mask = s.m.i32(mask);
+            let low = s.m.bin(b, Bin::And, at, mask);
+            let k = s.m.i32(k);
+            let is = s.m.cmp(b, pred::EQ, low, k);
+            let word = s.m.cast(b, Cast::ZExt, is, s.t.i32);
+            s.m.store(b, p, word);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD | INT_RANGE);
+            let compares = s.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| matches!(s.m.insts[i as usize].op, Op::Cmp(..)))
+                .count();
+            assert_eq!(compares, usize::from(!folds));
+        }
     }
 }

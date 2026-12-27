@@ -129,6 +129,9 @@ pub struct PiecesGlobals {
     /// buffer (`gbuf_vertex_buffer_create`, a vertex copy's in the arena).
     pub placed_vtable: usize,
     pub vertex_vtable: usize,
+    /// The class of the instance lists placed in a streamed resource: the
+    /// title's threads walk them every frame, for culling.
+    pub instances_vtable: usize,
 }
 
 /// The streaming pager's statements about its physical chunks, the bytes
@@ -1432,6 +1435,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             window_b: 0x9E1_DAD0,
             placed_vtable: 0x61E_0350,
             vertex_vtable: 0x65F_6FB0,
+            instances_vtable: 0x61E_0360,
         },
         graphics_address_at: 0xDA40,
         graphics_size_at: 0xDA60,

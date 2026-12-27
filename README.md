@@ -17,6 +17,7 @@ Hoje ele é feito para um jogo só, o GTA VI: parte das correções usa endereç
 - Memória, imagens, filas, cópias, ray tracing, pipelines e tela são nossos (`larp-vk` e `larp-d3d`). O Proton continua só para rodar o executável, que é de Windows.
 - Os shaders são convertidos para o formato do Vulkan; os 30.987 do cache de teste passaram no validador oficial.
 - Gerador de quadros próprio, opcional: cerca de 1 ms de placa e 36 MB em 1080p. Desligado, não usa nada.
+- Menos envios à placa por quadro: na cena de teste, de 45 a 48 para 34.
 
 ### Shaders sem engasgo
 - Tudo é compilado antes, na janela do lançador, com o jogo fechado, inclusive as combinações vistas nas suas partidas.
@@ -26,13 +27,20 @@ Hoje ele é feito para um jogo só, o GTA VI: parte das correções usa endereç
 ### Memória de vídeo
 - O que a CPU escreve vai direto para a VRAM, com Resizable BAR.
 - Cache de texturas proporcional à VRAM da placa e texturas compactadas em blocos menores.
-- Reservas de geometria e de ray tracing reduzidas ao que o jogo usa.
-- Em avaliação: imagens de desenho dividindo a mesma memória, como no console, e ray tracing reservando só o necessário (cerca de 900 MB a menos na cena de teste).
+- A geometria vai direto para a VRAM, no próprio endereço em que o jogo a pede, sem uma segunda cópia na RAM. O que esvazia volta para a placa.
+- Ray tracing reservando só o que usa.
+- Em placas com menos de 8 GB, as imagens de desenho dividem a mesma memória, como no console. Economiza cerca de 600 MB, mas pode mostrar manchas piscando.
+- O lançador pode simular uma placa de 8 GB ou 6 GB, com todas as economias ligadas.
 
 ### CPU
 - Cópias gravadas em Vulkan, em lote: 8 mil delas caíram de 2,0 a 2,9 ms para cerca de 0,5 ms no teste isolado.
 - Prioridade para as threads que seguram o quadro, sem senha de administrador.
 - Dados de objetos escritos direto no destino, sem cópia intermediária.
+- Menos conferência repetida por objeto desenhado: o que não mudou não é lido de novo.
+- Criação em massa de cópias dividida entre threads ao entrar no mundo.
+- Cópias de memória com AVX2 e dados do jogo em páginas de 2 MB.
+- Os vídeos que passam dentro do jogo ficam na RAM, onde o decodificador os relê sem esperar a placa.
+- Medições de desenvolvimento só rodam no modo de desenvolvedor.
 
 ### Estabilidade
 - Corrigida uma perda de dados do Proton ao trocar blocos de memória, a causa mais provável das quedas no carregamento.
@@ -67,7 +75,7 @@ Medidos em um i5-12400F com RTX 5060 Ti de 16 GB, perfil Series S, no Ubuntu.
 
 Os lugares visitados não eram os mesmos, então essa segunda tabela mostra a tendência, não uma medida exata. A troca do DirectX pelo Vulkan, sozinha, deixou o FPS praticamente igual. O que ela trouxe foi o controle do caminho até a placa, que permitiu parte dos ganhos acima. Na sessão de 37 minutos não houve queda, e 7 dos 8 engasgos foram nos primeiros 40 segundos.
 
-**Testado e descartado**, por não ajudar ou não compensar: huge pages, ntsync, descompressão na placa, texturas de endereço fixo, geometria sob demanda, envio por uma segunda thread, leitura antecipada e dados compactos por objeto.
+**Testado e descartado**, por não ajudar ou não compensar: descompressão na placa, texturas de endereço fixo, envio por uma segunda thread, leitura antecipada e dados compactos por objeto.
 
 ## Partes
 
@@ -77,6 +85,7 @@ Os lugares visitados não eram os mesmos, então essa segunda tabela mostra a te
 | `vodka` | Camada de compatibilidade, modificada a partir do [vodka](https://github.com/skuza-oss/vodka) |
 | `larp-d3d` | As chamadas gráficas da camada, atendidas direto em Vulkan |
 | `larp-vk` | Base Vulkan: memória, imagens, filas, gerador de quadros |
+| `diagnostico` | A chave única do modo de desenvolvedor |
 | `dxil-spirv` | Conversor de shaders, referência ao [projeto original](https://github.com/HansKristian-Work/dxil-spirv) |
 | `ferramentas` | Scripts de compilação e de medição |
 | `sonda-vulkan`, `sonda-esparsa` | Provas pequenas usadas para decidir o caminho |
@@ -104,9 +113,10 @@ cd lancador && cargo build --release
 ## Limites conhecidos
 
 - Desenvolvido e testado só em Ubuntu com uma placa NVIDIA. Há caminhos para AMD e Intel, ainda sem teste.
-- A VRAM média ficou em 9,3 GB numa placa de 16 GB. Simulando os ajustes para 8 GB, a cena de teste coube em 5,8 GB, mas nenhuma placa de 8 GB foi testada.
+- Numa placa de 16 GB, o jogo usou de 8,0 a 8,7 GB de VRAM na última sessão. Simulando 8 GB e 6 GB, uma cena calma de teste ficou em 6,0 e 5,8 GB, mas nenhuma placa desses tamanhos foi testada de verdade.
 - Em lugares muito cheios o FPS ainda cai para perto de 25.
-- As quedas antigas eram ocasionais: faltam mais horas de jogo para dizer que acabaram.
+- Ainda há quedas ocasionais: a última, em 26/12, perdeu a placa de vídeo depois de 34 minutos de jogo. A causa ainda não é conhecida.
+- Luzes pequenas e distantes podem piscar. A correção mexe em um shader do jogo, então o arquivo dela não pode ser distribuído aqui.
 
 ## Licença e origem
 

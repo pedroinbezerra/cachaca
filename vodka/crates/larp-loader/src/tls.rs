@@ -91,7 +91,11 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
     let mut count = 0;
     let mut i = 0;
-    while i + LOAD_LEN <= code.len() {
+    while let Some(next) = crate::find_byte(code, i, 0x65) {
+        i = next;
+        if i + LOAD_LEN > code.len() {
+            break;
+        }
         let c = &code[i..i + LOAD_LEN];
         let rex = c[1];
         let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };

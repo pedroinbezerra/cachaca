@@ -422,15 +422,6 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 }
 
 // Runtime recording only, outside the manifest's LARP_ inputs.
-fn batch_setting(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
-}
-
-fn batch_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| batch_setting(std::env::var("VODKA_BATCH_DETILE").ok().as_deref()))
-}
-
 enum Command<'a, O, D> {
     Transition(&'a [&'a D], D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
     BindPass,
@@ -523,7 +514,7 @@ pub(crate) unsafe fn record_wave<'a, O>(
     // trigger shader compilation, even when GPU detiling is disabled.
     let pass = PASS.get().and_then(Option::as_ref);
     // SAFETY: forward the caller's open list, resource holds and copy contract.
-    unsafe { record_wave_with(pass, list, ops, batch_enabled(), detile, copy) };
+    unsafe { record_wave_with(pass, list, ops, true, detile, copy) };
 }
 
 // SAFETY: same list and resource contract as record_wave. The test supplies
@@ -665,17 +656,6 @@ mod tests {
             },
         );
         events
-    }
-
-    #[test]
-    fn detile_batch_defaults_on_and_accepts_kill_switches() {
-        assert!(batch_setting(None));
-        assert!(batch_setting(Some("1")));
-        for off in ["0", " off ", "FALSE", "No"] {
-            assert!(!batch_setting(Some(off)));
-        }
-        let ops = [Op::Gpu(1, 0, 512), Op::Gpu(1, 512, 1024)];
-        assert_eq!(trace(&ops, batch_setting(Some("0"))), trace(&ops, false));
     }
 
     #[test]

@@ -42,7 +42,67 @@ pub const LATER_SWITCHES: &[&str] = &[
     "LARP_SUBMERGED_VOLUME_COLUMNS",
     "LARP_SUN_TILE_PACK",
     "LARP_WATER_TAPS",
+    "VODKA_AUD_14A1",
+    "VODKA_AUD_14A3",
+    "VODKA_AUD_14B1",
+    "VODKA_AUD_14B2",
+    "VODKA_AUD_14B3",
+    "VODKA_AUD_14B4",
+    "VODKA_AUD_14B6",
+    "VODKA_AUD_14B7",
+    "VODKA_AUD_14B8",
+    "VODKA_AUD_14C2",
 ];
+/// One audit change behind a `VODKA_AUD_*` switch ([`audit`]). The switches are in
+/// [`LATER_SWITCHES`], so setting one gives the shaders another cache key.
+#[derive(Clone, Copy)]
+pub(crate) enum Audit {
+    A14A1,
+    A14A3,
+    A14B1,
+    A14B2,
+    A14B3,
+    A14B4,
+    A14B6,
+    A14B7,
+    A14B8,
+    A14C2,
+}
+
+/// Name and whether on when unset, in [`Audit`] order.
+const AUDITS: [(&str, bool); 10] = [
+    ("VODKA_AUD_14A1", true),
+    ("VODKA_AUD_14A3", true),
+    // (rests on a reading of the program nobody has confirmed, and could change the image)
+    ("VODKA_AUD_14B1", false),
+    ("VODKA_AUD_14B2", true),
+    // (unproven for pixel helper lanes: off until asked for)
+    ("VODKA_AUD_14B3", false),
+    ("VODKA_AUD_14B4", true),
+    ("VODKA_AUD_14B6", true),
+    ("VODKA_AUD_14B7", true),
+    ("VODKA_AUD_14B8", true),
+    ("VODKA_AUD_14C2", true),
+];
+
+/// Whether an audit change is on, the environment read once: "0" turns one that is on off,
+/// "1" one that is off on.
+pub(crate) fn audit(a: Audit) -> bool {
+    static SET: OnceLock<u32> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let mut bits = 0;
+        for (k, (audit, on)) in AUDITS.iter().enumerate() {
+            let value = std::env::var_os(audit);
+            let is = |v: &str| value.as_ref().is_some_and(|x| x == v);
+            if (*on && !is("0")) || (!*on && is("1")) {
+                bits |= 1 << k;
+            }
+        }
+        bits
+    });
+    set >> (a as u32) & 1 != 0
+}
+
 pub const EMULATION: &[&str] = &[
     "LARP_VIEW_LIMIT",
     "LARP_HOST_MAX_WAVE",

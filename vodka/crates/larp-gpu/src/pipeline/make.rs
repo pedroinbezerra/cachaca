@@ -1720,10 +1720,14 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(mut p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| {
-        p.drawn = super::Published::new(super::hot_flags_cache());
-        Arc::new(p)
-    }).clone()
+    let shared = shared.get_or_insert_with(HashMap::new);
+    if let Some(kept) = shared.get(p.key.as_str()) {
+        return Arc::clone(kept);
+    }
+    p.drawn = super::Published::new(super::hot_flags_cache());
+    let p = Arc::new(p);
+    shared.insert(p.key.clone(), Arc::clone(&p));
+    p
 }
 
 /// A weak entry pins the allocation identity without retaining any PSO.
@@ -1775,8 +1779,7 @@ fn left_prepared(p: &Pending) -> bool {
 }
 
 fn key_left_prepared(key: &str) -> bool {
-    super::manifest::mode() == super::manifest::Mode::On
-        && super::manifest::expected(key).is_some_and(|name| super::blobs::on_disk(&name))
+    super::manifest::left_on_disk(key)
 }
 
 /// A listed creation that [`queue`] would only release at once: its key, if
@@ -3370,7 +3373,7 @@ fn next<'a>(
         }
         let bulk = bulk_building();
         let mut headroom = None;
-        let mut sample = || *headroom.get_or_insert_with(avail_memory_headroom);
+        let mut sample = || *headroom.get_or_insert_with(recent_headroom);
         if bulk && queue.pause_for_memory(worker, &mut sample) {
             queue.done(worker);
             // Hand the wake to another eligible worker before parking. Worker
@@ -3703,6 +3706,22 @@ fn add_warm_start_workers(pool: Pool) {
 /// Managed pagefile while virtual commit still looks healthy (#239).
 pub(crate) fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
+}
+
+/// [`avail_memory_headroom`] at most 50 ms old, for the workers' take of a job:
+/// the system is asked twenty times a second, not once a job under the queue's
+/// lock while every other worker waits for it.
+fn recent_headroom() -> Option<(u64, u64)> {
+    static LAST: Mutex<Option<(Instant, Option<(u64, u64)>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, seen)) if at.elapsed() < Duration::from_millis(50) => seen,
+        _ => {
+            let seen = avail_memory_headroom();
+            *last = Some((Instant::now(), seen));
+            seen
+        }
+    }
 }
 
 const CRITICAL_BYTES: u64 = 1 << 30;
@@ -4106,7 +4125,7 @@ fn spawn_worker(
                 if !bulk {
                     sync_driver_compiler_priority(false);
                 }
-                let asked = Instant::now();
+                let asked = diagnostico::Relogio::agora();
                 let Some(mut job) = next(i, &plan, warm_extra, &mut current_bulk) else {
                     WORKERS.fetch_sub(1, Ordering::Relaxed);
                     return;
@@ -4127,14 +4146,14 @@ fn spawn_worker(
 /// it: also when `make` ([`Pending::make`]; a parameter for the tests)
 /// panics, so that the worker goes on to the next one with nothing left
 /// counted as busy or waiting ([`Pending::make_with`]).
-fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
-    let began = Instant::now();
+fn worker_makes(p: &Pending, asked: diagnostico::Relogio, make: impl FnOnce(&Pending)) {
+    let began = diagnostico::Relogio::agora();
     BUSY.fetch_add(1, Ordering::Relaxed);
     p.make_with(make);
     BUSY.fetch_sub(1, Ordering::Relaxed);
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-    WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-    WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+    diagnostico::soma(&WORKER_NS[0], ns(began - asked));
+    diagnostico::soma(&WORKER_NS[1], ns(began.elapsed()));
     finished(p);
 }
 
@@ -4152,7 +4171,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        super::shed_dxil_apart();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -4442,7 +4461,7 @@ mod tests {
         registered.recv_timeout(Duration::from_secs(5)).unwrap();
         // Ensure the waiter actually released the lock to sleep.
         drop(DONE.0.lock().unwrap_or_else(|e| e.into_inner()));
-        worker_makes(&first, Instant::now(), |_| {
+        worker_makes(&first, diagnostico::Relogio::agora(), |_| {
             super::super::blobs::unless_on_disk(true, || panic!("index out of bounds in translation"));
         });
         waiter.join().unwrap();
@@ -4450,7 +4469,7 @@ mod tests {
         assert_eq!(BUSY.load(Ordering::Relaxed), 0);
         assert_eq!(first.queue_state.load(Ordering::Relaxed), MAKING);
         assert!(peek(&first).is_none());
-        worker_makes(&second, Instant::now(), |p| {
+        worker_makes(&second, diagnostico::Relogio::agora(), |p| {
             let _ = p.made.set(None);
         });
         assert!(matches!(second.made.get(), Some(None)));

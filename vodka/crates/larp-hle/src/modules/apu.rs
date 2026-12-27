@@ -10,10 +10,12 @@
 
 use std::alloc::Layout;
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
@@ -542,7 +544,12 @@ fn process(
         pcm.resize(needed, 0.0);
     }
     let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]) {
-        Ok(n) => n,
+        Ok(n) => {
+            if diagnostico::ligado() {
+                conta_pacote(packet);
+            }
+            n
+        }
         Err(e) => {
             odd("Opus stream: packet did not decode", command.id.stream as usize, format_args!("bytes={input_length} {e:?}"));
             result.error = BAD_PACKET;
@@ -584,6 +591,62 @@ fn process(
                 { command.first_frame },
                 { command.frame_count }
             ),
+        );
+    }
+}
+
+/// Se já passaram 10 s desde o último relato; a primeira chamada só começa a contar.
+pub(super) fn hora_de_relatar(ultimo: &mut Option<Instant>) -> bool {
+    let agora = Instant::now();
+    let antes = *ultimo.get_or_insert(agora);
+    let passou = agora.duration_since(antes) >= Duration::from_secs(10);
+    if passou {
+        *ultimo = Some(agora);
+    }
+    passou
+}
+
+/// Os últimos pacotes decodificados e quantos se repetiram.
+#[derive(Default)]
+struct Pacotes {
+    ordem: VecDeque<u64>,
+    vezes: HashMap<u64, u32>,
+    ultimo: Option<Instant>,
+    total: u64,
+    bytes: u64,
+    repetidos: u64,
+    bytes_repetidos: u64,
+}
+
+fn conta_pacote(packet: &[u8]) {
+    const JANELA: usize = 4096;
+    static PACOTES: OnceLock<Mutex<Pacotes>> = OnceLock::new();
+    let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(packet);
+    let mut p = PACOTES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    p.total += 1;
+    p.bytes += packet.len() as u64;
+    if p.vezes.contains_key(&hash) {
+        p.repetidos += 1;
+        p.bytes_repetidos += packet.len() as u64;
+    }
+    *p.vezes.entry(hash).or_default() += 1;
+    p.ordem.push_back(hash);
+    if p.ordem.len() > JANELA
+        && let Some(velho) = p.ordem.pop_front()
+        && let Some(n) = p.vezes.get_mut(&velho)
+    {
+        *n -= 1;
+        if *n == 0 {
+            p.vezes.remove(&velho);
+        }
+    }
+    if hora_de_relatar(&mut p.ultimo) {
+        tracing::info!(
+            total = p.total,
+            bytes = p.bytes,
+            repetidos = p.repetidos,
+            bytes_repetidos = p.bytes_repetidos,
+            "Opus: pacotes iguais a um dos últimos 4096"
         );
     }
 }

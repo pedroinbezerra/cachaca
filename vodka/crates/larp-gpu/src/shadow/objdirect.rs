@@ -103,11 +103,45 @@ impl Empty {
             *word = if empty { *word | bit } else { *word & !bit };
             wrote += to.len() as u64;
         }
-        BLOCKS[0].fetch_add(wrote, Relaxed);
-        BLOCKS[1].fetch_add(passed, Relaxed);
+        diagnostico::soma(&BLOCKS[0], wrote);
+        diagnostico::soma(&BLOCKS[1], passed);
         true
     }
+
+    /// For an upload that waits in the queue: the bytes at `from` into the
+    /// upload memory `into`, up to the last block that is not empty on both
+    /// sides, and how many bytes of it are to be copied. None if a page could
+    /// not be read: all of it is then to be sent. No block becomes known as
+    /// empty here, only the other way: two closes may read out of the
+    /// queue's order (`VODKA_LE_FORA`).
+    pub(super) fn put_queued(&mut self, from: *const u8, into: &mut [u8]) -> Option<usize> {
+        self.0.resize(into.len().div_ceil(BLOCK).div_ceil(64), 0);
+        let mut end = 0;
+        for at in (0..into.len()).step_by(BLOCK) {
+            let (i, to) = (at / BLOCK, (at + BLOCK).min(into.len()));
+            let (word, bit) = (&mut self.0[i / 64], 1u64 << (i % 64));
+            // (The first goes always: a copy of no bytes is none.)
+            if at > 0 && *word & bit != 0 && crate::safecopy::all_zero_known(from.wrapping_add(at), to - at) {
+                continue;
+            }
+            *word &= !bit;
+            // The empty blocks passed over since lie inside what is copied.
+            into[end..at].fill(0);
+            if !crate::safecopy::copy_known(from.wrapping_add(at), into[at..to].as_mut_ptr(), to - at) {
+                self.forget();
+                return None;
+            }
+            end = to;
+        }
+        diagnostico::soma(&QUEUED[0], end as u64);
+        diagnostico::soma(&QUEUED[1], (into.len() - end) as u64);
+        Some(end)
+    }
 }
+
+/// Of the queued uploads: bytes sent, and left out as empty on both sides,
+/// since the last line.
+pub(super) static QUEUED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Direct {
     pub(super) fn new(map: *mut u8) -> Direct {
@@ -163,6 +197,35 @@ pub(super) struct Write<'a> {
     epoch: u64,
 }
 
+/// Where the CPU maps the copy.
+pub(crate) fn object_map(shadow: &Shadow) -> Option<usize> {
+    shadow.object_direct.as_deref().map(|d| d.map)
+}
+
+/// Runs `then` with no upload of the copy on its way and none able to start:
+/// what stands in the copy is what the title last closed. None (not run)
+/// otherwise.
+pub(crate) fn object_quiet<T>(shadow: &Shadow, then: impl FnOnce() -> Option<T>) -> Option<T> {
+    let direct = shadow.object_direct.as_deref()?;
+    let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    // (A submission still reading the copy does not matter: nothing is written here.)
+    if direct.marks[0].load(Relaxed) > crate::host::finished() {
+        return None;
+    }
+    // From here on the title writes past what is known of its blocks.
+    direct.lock().forget();
+    then()
+}
+
+/// The title closed a lock whose bytes it wrote straight into the copy.
+pub(super) fn written_by_title(shadow: &Shadow) {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if let Some(direct) = shadow.object_direct.as_deref() {
+        let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        direct.marks[1].fetch_max(crate::heapfeed::direct_cut() + 1, Relaxed);
+    }
+}
+
 /// Decide under OWNED_SENDS so a cut cannot miss the shared write epoch.
 /// At first use the copy is still private, so its own lock is uncontended.
 /// None leaves the ordinary queued upload responsible for the bytes.
@@ -173,8 +236,8 @@ pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Wr
     let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
     let Some(writing) = direct.reserve(finished, cut, crate::heapfeed::post_cut()) else {
         if matches!(why, crate::bufobj::Sent::Close) {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(shadow.len, Relaxed);
+            diagnostico::soma(&COUNTS[2], 1);
+            diagnostico::soma(&COUNTS[3], shadow.len);
         }
         return None;
     };
@@ -185,13 +248,13 @@ pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Wr
 impl Write<'_> {
     /// No table or send lock is held over the title read.
     pub(super) fn finish(mut self) {
+        let started = diagnostico::Relogio::agora();
         #[cfg(feature = "diagnostics")]
         check::written(self.shadow);
         // SAFETY: the copy is mapped whole and held alive by shadow.
         // The per-copy lock excludes any overlapping writes.
         let into = unsafe { std::slice::from_raw_parts_mut(self.direct.map as *mut u8, self.shadow.len as usize) };
         if cfg!(not(feature = "diagnostics"))
-            && crate::alternar::skips_empty()
             && self.writing.put(self.object.start as *const u8, into)
         {
             crate::bufobj::sent(self.object, self.why, into);
@@ -200,11 +263,15 @@ impl Write<'_> {
             super::write_object(self.object, self.why, into);
         }
         if matches!(self.why, crate::bufobj::Sent::Close) {
-            COUNTS[0].fetch_add(1, Relaxed);
-            COUNTS[1].fetch_add(self.shadow.len, Relaxed);
+            diagnostico::soma(&COUNTS[0], 1);
+            diagnostico::soma(&COUNTS[1], self.shadow.len);
         }
+        diagnostico::soma(&SPENT, started.elapsed().as_nanos() as u64);
     }
 }
+
+/// Since the last line: nanoseconds writing in place.
+static SPENT: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Write<'_> {
     fn drop(&mut self) {
@@ -265,10 +332,10 @@ pub(crate) mod check {
             // ordered against this look: the guards it decided by still hold.
             let _writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
             if object.lock_open() || !object.in_class() || pending {
-                COUNTS[1].fetch_add(1, Relaxed);
+                diagnostico::soma(&COUNTS[1], 1);
                 continue;
             }
-            COUNTS[0].fetch_add(1, Relaxed);
+            diagnostico::soma(&COUNTS[0], 1);
         }
     }
 
@@ -306,6 +373,12 @@ pub(crate) fn line(frames: f64) {
     if wrote + passed > 0.0 {
         tracing::info!("objetos escritos por blocos, por quadro: {wrote:.2} MB copiados, {passed:.2} MB vazios nao copiados de novo");
     }
+    tracing::info!("objetos escritos no lugar: {:.3} ms por quadro", SPENT.swap(0, Relaxed) as f64 / 1e6 / frames);
+    crate::naplaca::linha(frames);
+    let [sent, left] = QUEUED.each_ref().map(|b| b.swap(0, Relaxed) as f64 / 1e6 / frames);
+    if sent + left > 0.0 {
+        tracing::info!("objetos pela fila, por quadro: {sent:.2} MB enviados, {left:.2} MB vazios de fora");
+    }
 }
 
 #[cfg(test)]
@@ -341,6 +414,38 @@ mod tests {
                 assert!(empty.put(title.as_ptr(), &mut card));
                 assert!(title == card, "{len} bytes, round {round}");
             }
+        }
+    }
+
+    #[test]
+    fn queued_uploads_leave_the_copy_whole() {
+        for len in [1, 63, BLOCK, BLOCK + 1, 9 * BLOCK, 70 * BLOCK + 777] {
+            let mut title = vec![0u8; len];
+            let mut card = vec![0xa5u8; len];
+            let mut empty = Empty::default();
+            let mut x = 0x1234_5677u32;
+            let mut next = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as usize };
+            let mut left = 0;
+            for round in 0..600 {
+                for _ in 0..next() % 4 {
+                    let a = next() % len;
+                    let b = (a + next() % (3 * BLOCK)).min(len);
+                    title[a..b].fill(if next() % 3 != 0 { 0 } else { next() as u8 });
+                }
+                if next() % 2 == 0 {
+                    // (What upload memory holds from before: anything.)
+                    let mut upload = vec![0x5au8; len];
+                    let n = empty.put_queued(title.as_ptr(), &mut upload).unwrap();
+                    assert!(n > 0 && n <= len);
+                    card[..n].copy_from_slice(&upload[..n]);
+                    left += len - n;
+                } else {
+                    assert!(empty.put(title.as_ptr(), &mut card));
+                }
+                assert!(title == card, "{len} bytes, round {round}");
+            }
+            // (Under 32 bytes a last block is not looked at: always sent.)
+            assert!(len < 2 * BLOCK || left > 0);
         }
     }
 

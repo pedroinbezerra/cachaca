@@ -507,7 +507,7 @@ impl Twin {
 
 impl Drop for Twin {
     fn drop(&mut self) {
-        TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        diagnostico::tira(&TWINS[0], 1);
     }
 }
 
@@ -530,14 +530,14 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = hosted_ref(this, true)?;
     #[cfg(feature = "diagnostics")]
-    if let Some(t) = &twin {
+    if let Some(t) = twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    // (As in `host_resource`: the twin lives as long as the host copy, which
+    // a depth texture keeps until the title releases it.)
+    twin.as_ref().map(|t| &t.colour.texture)
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -548,14 +548,14 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let (_, twin) = hosted_ref(this, true)?;
+    let twin = twin.as_ref()?;
     let plane = twin.plane_or_make()?;
     #[cfg(feature = "diagnostics")]
     twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    // SAFETY: as in `twin_resource`. The OnceLock retains the same plane
-    // for the lifetime of the twin.
-    Some(unsafe { &*std::ptr::from_ref(&plane.texture) })
+    // (As in `twin_resource`: the OnceLock retains the same plane for the
+    // lifetime of the twin.)
+    Some(&plane.texture)
 }
 
 /// The console's 16-bit depth-stencil formats use R16 typeless for the
@@ -578,7 +578,6 @@ fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> Option<std::sync::Arc<Twin>> {
-    use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
     const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
@@ -595,7 +594,7 @@ fn twin_texture(
     let plane_format = twin_plane_format(desc.format);
     let stencil = plane_format.is_some();
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
-        TWINS[1].fetch_add(1, Relaxed);
+        diagnostico::soma(&TWINS[1], 1);
         return None;
     }
     let host = crate::host::host()?;
@@ -625,7 +624,7 @@ fn twin_texture(
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
     }
     let Some(texture) = texture else {
-        TWINS[1].fetch_add(1, Relaxed);
+        diagnostico::soma(&TWINS[1], 1);
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
@@ -655,14 +654,14 @@ fn twin_texture(
             );
         }
         let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
-            TWINS[1].fetch_add(1, Relaxed);
+            diagnostico::soma(&TWINS[1], 1);
             return None;
         };
         Some(buffer)
     } else {
         None
     };
-    TWINS[0].fetch_add(1, Relaxed);
+    diagnostico::soma(&TWINS[0], 1);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
@@ -1607,10 +1606,10 @@ pub(crate) static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Every title texture alive (not buffers), by address: for the statements
 /// that find a texture by address after the fact ([`host_copy_stated`]) and
 /// the memory line. A texture leaves the table before it is freed.
-static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static TEXTURES: std::sync::Mutex<crate::host::FastSet<usize>> =
+    std::sync::Mutex::new(crate::host::FastSet::with_hasher(crate::host::FastHash::new()));
 
-fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+fn textures() -> std::sync::MutexGuard<'static, crate::host::FastSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1855,6 +1854,19 @@ pub(crate) fn host_waits(this: This) -> bool {
         && !split_uav_registered(this, &r.desc)
 }
 
+/// [`hosted`] by reference, for a caller that only looks: the resource
+/// holds what it made, so no count goes up and down.
+fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    if r.host.made.get().is_none() {
+        hosted(this, make)?;
+    }
+    r.host.made.get()
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
@@ -1928,7 +1940,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         add(N::AliveBytes, host.bytes);
         host.casts = casts;
     }
-    COPIES_MADE.fetch_add(1, Relaxed);
+    diagnostico::soma(&COPIES_MADE, 1);
     let host = std::sync::Arc::new(host);
     // A texture of the title's events: filled whole from title memory
     // now (what its last event left there), ahead of the next
@@ -1958,7 +1970,7 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
     all.contains(&(resource as usize))
         && crate::descriptor::waits(resource as usize)
         && host_waits(resource)
-        && hosted(resource, true).is_some()
+        && hosted_ref(resource, true).is_some()
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -1970,9 +1982,7 @@ pub(crate) fn host_made<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
-    // SAFETY: as in `host_resource`.
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some(&hosted_ref(this, false)?.0.texture)
 }
 
 /// For the memory line ([`Census::by`]): the kinds of title textures by
@@ -2202,15 +2212,16 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
-        use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let bytes = host_bytes(desc);
-        HOST_TEXTURES[0].fetch_add(1, Relaxed);
-        HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        // (The size is only counted and listed: not asked without the
+        // developer's mode.)
+        let bytes = if diagnostico::ligado() { host_bytes(desc) } else { 0 };
+        diagnostico::soma(&HOST_TEXTURES[0], 1);
+        diagnostico::soma(&HOST_TEXTURES[1], bytes);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
-            shape: shape_of(&texture, &desc),
+            shape: shape_of(&desc),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2242,9 +2253,8 @@ impl HostTexture {
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
     /// handle's texture (`crate::texevents`), not here.
     fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
-        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
+        diagnostico::tira(&HOST_TEXTURES[1], own.bytes);
         own.bytes = 0;
         own
     }
@@ -2357,8 +2367,8 @@ impl Drop for HostTexture {
         if crate::host::is_target_capable(self.flags) {
             crate::host::invalidate_target_views();
         }
-        HOST_TEXTURES[0].fetch_sub(1, Relaxed);
-        HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        diagnostico::tira(&HOST_TEXTURES[0], 1);
+        diagnostico::tira(&HOST_TEXTURES[1], self.bytes);
         if !self.casts.is_empty() {
             use crate::formatviews::{N, sub};
             sub(N::Alive, 1);
@@ -2370,32 +2380,20 @@ impl Drop for HostTexture {
     }
 }
 
-/// The mips, array slices (one for a volume) and planes of host texture
-/// `texture`, of description `desc`.
-fn shape_of(
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
-) -> [u32; 3] {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
+/// The mips, array slices (one for a volume) and planes of a host texture
+/// of description `desc`.
+fn shape_of(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> [u32; 3] {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    // The planes of a DXGI format, as the host answers them: the depth
+    // formats with stencil and their typeless families (19 to 22, 44 to 47),
+    // and video (103 to 106, 110, 130 to 132).
+    let planes = match desc.Format.0 {
+        19..=22 | 44..=47 | 103..=106 | 110 | 130 => 2,
+        131 | 132 => 3,
+        _ => 1,
     };
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain queries: the texture's device, and a format's planes
-    // into a structure of the given size.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
-            if asked.is_err() {
-                info.PlaneCount = 1;
-            }
-        }
-    }
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
+    [u32::from(desc.MipLevels).max(1), slices.max(1), planes]
 }
 
 /// Live placed descriptions in the lookup table, for the memory line.
@@ -2414,10 +2412,9 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    // (The resource holds the host copy until the title releases it; lists
+    // and slots that name the texture hold it past that.)
+    Some(&hosted_ref(this, true)?.0.texture)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -2563,7 +2560,7 @@ fn host_texture(
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
     if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
-        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        diagnostico::soma(&DEPTH_UNORDERED[0], 1);
     }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
@@ -2960,7 +2957,10 @@ impl Drop for Resource {
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // (A buffer is in none of what this forgets.)
+        if self.desc.dimension != BUFFER {
+            crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {

@@ -197,6 +197,12 @@ impl HostPolicy {
         let amd = vendor == Vendor::Amd;
         let native_nvidia = vendor == Vendor::Nvidia && !wine;
         let nvidia_wine = vendor == Vendor::Nvidia && wine;
+        // Two of the Wine precautions were taken for vkd3d-proton's sake and
+        // may be the driver's: with the layer's own engine each can be let
+        // go by hand, to be tried (`VODKA_AUD_RT_UPDATABLE=1`,
+        // `VODKA_AUD_RT_ORDEM=1`).
+        let own_engine = read("VODKA_MOTOR").is_ok_and(|m| m.trim().eq_ignore_ascii_case("vulkan"));
+        let let_go = |name: &str| own_engine && read(name).is_ok_and(|v| v.trim() == "1");
         let driver_version = if !wine && family == GpuFamily::NvidiaBlackwell {
             umd()
         } else {
@@ -255,8 +261,8 @@ impl HostPolicy {
                 Some("1") => true,
                 _ => native_nvidia,
             },
-            keep_updatable_rt_whole: nvidia_wine,
-            order_rt_position_copies: nvidia_wine,
+            keep_updatable_rt_whole: nvidia_wine && !let_go("VODKA_AUD_RT_UPDATABLE"),
+            order_rt_position_copies: nvidia_wine && !let_go("VODKA_AUD_RT_ORDEM"),
             bvh_fences: amd,
         }
     }
@@ -510,7 +516,13 @@ fn rtas_copy_barrier_for(wine: bool, value: Option<&str>) -> bool {
 pub(crate) fn rtas_copy_barrier() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     let Some(wine) = crate::host::cached_wine() else { return false };
-    *ENABLED.get_or_init(|| rtas_copy_barrier_for(wine, std::env::var("LARP_RTAS_COPY_BARRIER").ok().as_deref()))
+    *ENABLED.get_or_init(|| {
+        // The layer's own engine puts the copies in the stage of the builds,
+        // which its unordered access barriers around them already name: the
+        // two barriers more are vkd3d-proton's need only.
+        let vkd3d = wine && !(crate::motor::vulkan() && crate::perf_flags::aud_rtas_barrier());
+        rtas_copy_barrier_for(vkd3d, std::env::var("LARP_RTAS_COPY_BARRIER").ok().as_deref())
+    })
 }
 
 fn compiler_guard(amd: bool, wine: bool, value: Option<&str>) -> bool {
@@ -561,6 +573,21 @@ fn affected_shadow_driver(umd: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wine_ray_tracing_precautions_are_let_go_only_when_asked_on_the_own_engine() {
+        let policy = |engine: &'static str, asked: &'static str| {
+            HostPolicy::detect(Vendor::Nvidia, 0, "NVIDIA GeForce RTX 4060", true, || None, move |key| match key {
+                "VODKA_MOTOR" => Ok(engine.to_owned()),
+                "VODKA_AUD_RT_UPDATABLE" | "VODKA_AUD_RT_ORDEM" => Ok(asked.to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+        };
+        for (engine, asked, kept) in [("vulkan", "0", true), ("d3d12", "1", true), ("vulkan", "1", false)] {
+            let p = policy(engine, asked);
+            assert_eq!((p.keep_updatable_rt_whole, p.order_rt_position_copies), (kept, kept));
+        }
+    }
 
     #[test]
     fn new_mappings_default_to_copy_ordering_only_on_amd() {

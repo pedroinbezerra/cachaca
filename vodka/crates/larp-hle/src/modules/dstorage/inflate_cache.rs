@@ -4,7 +4,7 @@
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARDS: usize = 16;
@@ -108,7 +108,7 @@ fn allocate_output(
     Ok(data)
 }
 
-fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), HRESULT> {
+pub(super) fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
     super::stats::timed(super::Phase::Inflate, || {
         debug_assert!(data.is_empty());
@@ -187,7 +187,62 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
     &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
 }
 
-fn count(hit: bool, size: usize, memory: bool) {
+fn mix(key: &Key) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(key)
+}
+
+/// The blocks asked for lately, by the hash of their key: one place each, the
+/// newest stays. A wrong yes keeps a block early, a wrong no keeps it late.
+struct Asked([AtomicU32; 1 << 16]);
+
+static ASKED: Asked = Asked([const { AtomicU32::new(0) }; 1 << 16]);
+
+impl Asked {
+    /// Whether `key` was asked for before; it is from now on.
+    fn again(&self, key: &Key) -> bool {
+        let hash = mix(key);
+        let tag = (hash >> 32) as u32 | 1;
+        self.0[hash as usize & 0xffff].swap(tag, Relaxed) == tag
+    }
+}
+
+/// Of `LARP_INFLATE_STATS=1`: how blocks come back, whatever the cache keeps.
+#[derive(Default)]
+struct Returns {
+    /// Per block: how often it was asked for, and `clock` at the last time.
+    seen: HashMap<u64, (u32, u64)>,
+    /// Bytes asked for so far.
+    clock: u64,
+    /// Requests that came back within [`Returns::WITHIN`] MiB of others, or later.
+    within: [u64; 6],
+}
+
+impl Returns {
+    const WITHIN: [u64; 5] = [32, 128, 512, 2048, 8192];
+
+    fn asked(&mut self, key: u64, size: u64) {
+        let clock = self.clock;
+        self.clock += size;
+        let block = self.seen.entry(key).or_insert((0, clock));
+        if block.0 > 0 {
+            let since = (clock - block.1) >> 20;
+            self.within[Self::WITHIN.iter().position(|&w| since < w).unwrap_or(5)] += 1;
+        }
+        *block = (block.0 + 1, clock);
+    }
+
+    /// Blocks asked for once, twice, three to five times, and more.
+    fn times(&self) -> [usize; 4] {
+        let mut times = [0; 4];
+        for &(n, _) in self.seen.values() {
+            times[match n { 1 => 0, 2 => 1, 3..=5 => 2, _ => 3 }] += 1;
+        }
+        times
+    }
+}
+
+fn count(key: &Key, hit: bool, size: usize, memory: bool) {
     static REPORT: OnceLock<bool> = OnceLock::new();
     if !*REPORT.get_or_init(|| std::env::var("LARP_INFLATE_STATS").as_deref() == Ok("1")) {
         return;
@@ -197,13 +252,26 @@ fn count(hit: bool, size: usize, memory: bool) {
     static HITS: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
     if hit {
-        HITS.fetch_add(1, Relaxed);
+        diagnostico::soma(&HITS, 1);
         BYTES.fetch_add(size as u64, Relaxed);
     }
     if memory {
-        MEMORY.fetch_add(1, Relaxed);
+        diagnostico::soma(&MEMORY, 1);
     }
+    static RETURNS: Mutex<Option<Returns>> = Mutex::new(None);
+    let mut returns = RETURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let returns = returns.get_or_insert_default();
+    returns.asked(mix(key), size as u64);
     let requests = REQUESTS.fetch_add(1, Relaxed) + 1;
+    if requests % 8192 == 0 {
+        tracing::info!(
+            "pedidos de disco: {} MB pedidos; pedacos pedidos 1, 2, 3 a 5 e mais vezes: {:?}; voltaram depois de menos \
+             de 32, 128, 512, 2048 e 8192 MB, ou mais: {:?}",
+            returns.clock >> 20,
+            returns.times(),
+            returns.within
+        );
+    }
     if requests % 1024 == 0 {
         tracing::info!(
             requests,
@@ -288,14 +356,22 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
     let key = Key { source, size };
     let bucket = shard(&key);
     let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
-    count(hit.is_some(), size as usize, memory);
+    count(&key, hit.is_some(), size as usize, memory);
     match hit {
         Some(data) => Lookup::Hit(data),
+        // Served from private memory, as with the cache off.
+        None if !ASKED.again(&key) => Lookup::Miss(Miss(None)),
         None => Lookup::Miss(Miss(Some((key, limit)))),
     }
 }
 
 impl Miss {
+    /// Whether this decode goes into the cache. Otherwise its bytes are
+    /// nobody's once the destination has them.
+    pub(super) fn retem(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Promote a verified disk hit using the same key, admission limits and
     /// retirement path as a fresh inflate. A failed copy is just a cache miss.
     pub(super) fn remember_stored(self, bytes: &[u8]) {
@@ -556,6 +632,30 @@ pub(super) mod tests {
         stream.to_vec()
     }
 
+    #[test]
+    fn a_block_counts_as_asked_from_its_second_request() {
+        let asked = Asked([const { AtomicU32::new(0) }; 1 << 16]);
+        let key = |offset| Key { source: Source::File { generation: 7, offset, bytes: 100 }, size: 65536 };
+        for offset in 0..500 {
+            assert!(!asked.again(&key(offset)), "{offset}");
+            assert!(asked.again(&key(offset)), "{offset}");
+        }
+        assert!((0..500).filter(|&o| asked.again(&key(o))).count() > 480);
+    }
+
+    #[test]
+    fn returns_are_told_by_the_bytes_between_them() {
+        let mut r = Returns::default();
+        r.asked(1, 1 << 20);
+        r.asked(1, 1 << 20);
+        r.asked(2, 200 << 20);
+        r.asked(1, 1 << 20);
+        r.asked(3, 9000 << 20);
+        r.asked(2, 200 << 20);
+        assert_eq!(r.times(), [1, 1, 1, 0]);
+        assert_eq!(r.within, [1, 0, 1, 0, 0, 1]);
+    }
+
     // Compare the actual request dispatcher with the cache disabled, on a
     // miss, and on a second request. Observe the post-fill GPU notification
     // on this worker, including when the decoder reports an error.
@@ -567,6 +667,8 @@ pub(super) mod tests {
     ) -> Vec<u8> {
         let mut baseline = Vec::new();
         let size = request.destination_size as usize;
+        // (Kept from the second time on.)
+        ASKED.again(&key);
         for limit in [0, MIB, MIB] {
             let mut out = vec![0xa5; size];
             let request = Request {
@@ -1217,6 +1319,7 @@ pub(super) mod tests {
             Entry::Uncached(_) => panic!("cacheable stream unexpectedly bypassed the cache"),
             Entry::Replay(_) => panic!("valid stream unexpectedly failed"),
         };
+        ASKED.again(&memory_request(&src, 8192).1);
         let first = decoded(&req);
         let again = decoded(&req);
         assert!(Arc::ptr_eq(&first, &again));
@@ -1225,6 +1328,7 @@ pub(super) mod tests {
             120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 110, 239, 31, 202, 30, 14, 40, 0, 0, 0,
             160, 115, 3, 15, 60, 32, 61,
         ]);
+        ASKED.again(&memory_request(&src, 8192).1);
         req.source = src.as_ptr().cast();
         let changed = decoded(&req);
         assert_eq!(changed.as_slice(), &[0x42; 4096]);

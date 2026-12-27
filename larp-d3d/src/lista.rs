@@ -6,6 +6,7 @@ mod copias;
 pub(crate) mod fila;
 
 pub use comandos::{copia_regioes, sobe_textura};
+pub use fila::{envios, sinal_vem};
 
 use crate::comum::placa;
 use ash::{khr, vk};

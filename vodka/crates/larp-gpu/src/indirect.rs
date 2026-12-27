@@ -49,10 +49,15 @@ fn clamp_source(parts: u32) -> String {
          static const uint BUDGET = {BUDGET}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint PART = {PART}u;\n\
-         static const uint PART_WORDS = {}u;\n{SOURCE}",
+         static const uint PART_WORDS = {}u;\n\
+         {NOTED}{SOURCE}",
         PART_BYTES / 4
     )
 }
+
+/// Whether the clamp notes what it saw in the budget's words past the first,
+/// which only reports read ([`make`] turns it off without them).
+const NOTED: &str = "static const uint NOTES = 1u;\n";
 
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
 // Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
@@ -227,7 +232,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2 && asked != 0) {
+    if (NOTES != 0u && active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
@@ -306,13 +311,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint3 out3 = over ? uint3(0, 0, 0) : groups;
             changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
         }
-        if (changed) {
+        if (NOTES != 0u && changed) {
             uint was;
             InterlockedAdd(changed_count, 1u, was);
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0) {
+    if (NOTES != 0u && gi == 0 && n > 0) {
         uint was;
         if (rkind > 2 && all_asked != 0) {
             InterlockedMax(budget[1], largest_asked, was);
@@ -392,9 +397,15 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
 
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+    // The same condition as the budget the CPU reads (`HostList::budget`).
+    let mut source = clamp_source(SPLIT);
+    if !(cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG)) {
+        source = source.replacen(NOTED, "static const uint NOTES = 0u;\n", 1);
+    }
+    make_from(device, &source)
 }
 
+#[cfg(test)]
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, &clamp_source(SPLIT))
 }
@@ -1320,6 +1331,7 @@ mod tests {
         let source = clamp_source(SPLIT);
         assert!(source.contains(&format!("static const uint SPLIT = {SPLIT}u;")));
         assert!(source.contains("static const uint GROUPS = 1u << 20;"));
+        assert!(source.contains(super::NOTED));
         assert!(source.contains(&format!("static const uint BUDGET = {BUDGET}u;")));
         assert_eq!(SPLIT * PART, 393_210);
         assert_eq!(SPLIT * PART / 8, 49_151);

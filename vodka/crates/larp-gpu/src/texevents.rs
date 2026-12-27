@@ -95,7 +95,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -360,7 +360,7 @@ fn unaligned_blocks() -> bool {
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
 /// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+static SHAPES: LazyLock<Mutex<crate::host::FastMap<([u32; 14], u32, bool), Option<Arc<Shape>>>>> = LazyLock::new(Mutex::default);
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
     if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
@@ -740,12 +740,12 @@ impl Hosted {
     /// (LarpCity PR #5691: heap compaction.)
     pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
         let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
-        ALIVE[0].fetch_add(1, Relaxed);
-        ALIVE[1].fetch_add(bytes, Relaxed);
+        diagnostico::soma(&ALIVE[0], 1);
+        diagnostico::soma(&ALIVE[1], bytes);
         let sized = &ALIVE_BY[size_class(bytes)];
-        sized[0].fetch_add(1, Relaxed);
-        sized[1].fetch_add(bytes, Relaxed);
-        MADE[self.kind].fetch_add(1, Relaxed);
+        diagnostico::soma(&sized[0], 1);
+        diagnostico::soma(&sized[1], bytes);
+        diagnostico::soma(&MADE[self.kind], 1);
         let moved = self.remade(heap);
         let _ = moved.made.set(Some((texture, bytes)));
         Arc::new(moved)
@@ -809,7 +809,7 @@ impl Hosted {
                 }
                 let made = self.make_texture(by);
                 if made.is_none() {
-                    NOT_MADE.fetch_add(1, Relaxed);
+                    diagnostico::soma(&NOT_MADE, 1);
                 }
                 made
             })
@@ -867,13 +867,13 @@ impl Hosted {
                  footprints were worked out from (said once; counted)"
             );
         }
-        ALIVE[0].fetch_add(1, Relaxed);
-        ALIVE[1].fetch_add(bytes, Relaxed);
+        diagnostico::soma(&ALIVE[0], 1);
+        diagnostico::soma(&ALIVE[1], bytes);
         let sized = &ALIVE_BY[size_class(bytes)];
-        sized[0].fetch_add(1, Relaxed);
-        sized[1].fetch_add(bytes, Relaxed);
-        MADE[self.kind].fetch_add(1, Relaxed);
-        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        diagnostico::soma(&sized[0], 1);
+        diagnostico::soma(&sized[1], bytes);
+        diagnostico::soma(&MADE[self.kind], 1);
+        diagnostico::soma(&MADE_BY[by as usize], 1);
         // For the heaps' compaction (`crate::mips` `compact`).
         // (LarpCity PR #5691.)
         self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
@@ -959,7 +959,7 @@ impl Hosted {
         // preview on the next drain. Never block a slot writer on the reader.
         let Some(mut notes) = self.views.as_ref().and_then(|v| v.try_notes()) else { return };
         note_view(&mut notes, words, note);
-        VIEWS_MOST.fetch_max(notes.len() as u64, Relaxed);
+        diagnostico::maior(&VIEWS_MOST, notes.len() as u64);
     }
 
     /// A list-private descriptor cannot be read by an earlier submission.
@@ -978,9 +978,9 @@ impl Hosted {
             } else {
                 1
             };
-            VIEW_AGES[age].fetch_add(1, Relaxed);
+            diagnostico::soma(&VIEW_AGES[age], 1);
         } else if first {
-            VIEWS_BY_LISTS.fetch_add(1, Relaxed);
+            diagnostico::soma(&VIEWS_BY_LISTS, 1);
         }
     }
 
@@ -1126,12 +1126,12 @@ impl Drop for Hosted {
         let early = self.early.close();
         // (One that left before any needed it was never made.)
         let Some((texture, bytes)) = self.made.take().flatten().or(early) else { return };
-        ALIVE[0].fetch_sub(1, Relaxed);
-        ALIVE[1].fetch_sub(bytes, Relaxed);
+        diagnostico::tira(&ALIVE[0], 1);
+        diagnostico::tira(&ALIVE[1], bytes);
         let by = &ALIVE_BY[size_class(bytes)];
-        by[0].fetch_sub(1, Relaxed);
-        by[1].fetch_sub(bytes, Relaxed);
-        RETIRED[self.kind].fetch_add(1, Relaxed);
+        diagnostico::tira(&by[0], 1);
+        diagnostico::tira(&by[1], bytes);
+        diagnostico::soma(&RETIRED[self.kind], 1);
         // A running submission may still read it.
         crate::host::retire(texture);
     }
@@ -1778,9 +1778,9 @@ struct Shard {
 }
 
 impl Shard {
+    /// Its reader is woken by [`wake`], once the caller let its locks go.
     fn push(&self, late: Arc<Late>) {
         lock(&self.waiting).push_back((late, crate::list::DetileQueued::new()));
-        self.ready.notify_one();
     }
 
     fn pop(&self) -> Arc<Late> {
@@ -1817,6 +1817,16 @@ fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
         .and_then(|s| s.trim().parse().ok())
         .filter(|n| (1..=8).contains(n))
         .unwrap_or_else(|| crate::mips::pool_workers(logical))
+}
+
+/// Wakes the readers [`Queue::enqueue`] named, with the registry's and the
+/// queue's locks let go: a reader woken under them waited for them at once.
+fn wake(shards: &[Arc<Shard>], named: u64) {
+    let mut left = named;
+    while left != 0 {
+        shards[left.trailing_zeros() as usize].ready.notify_one();
+        left &= left - 1;
+    }
 }
 
 fn shard_index(address: u64, count: usize) -> usize {
@@ -1929,12 +1939,17 @@ fn make_upload(want: Want) -> Option<Made> {
 impl Queue {
     // Under the registry lock, give both readers the same order, including
     // uploads the worker must wait for without reading.
-    fn enqueue(&mut self, late: Arc<Late>, frame: u64, shards: &[Arc<Shard>]) {
+    // Returns the reader to [`wake`] afterwards, as a bit.
+    #[must_use]
+    fn enqueue(&mut self, late: Arc<Late>, frame: u64, shards: &[Arc<Shard>]) -> u64 {
         late.hosted.queued.fetch_add(1, Relaxed);
         self.uploads.push(Pending { late: late.clone(), frame });
-        if !shards.is_empty() {
-            shards[shard_index(late.address, shards.len())].push(late);
+        if shards.is_empty() {
+            return 0;
         }
+        let reader = shard_index(late.address, shards.len());
+        shards[reader].push(late);
+        1 << reader
     }
 
     /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
@@ -2236,8 +2251,24 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let out = (f(bytes), missing);
+        // `VODKA_AUD_READ_SHRINK=1` (off by default: it pays CPU, the pages
+        // touched again, for RAM): a thread does not keep the largest
+        // texture it ever read.
+        if read.capacity() > READ_KEPT && size <= READ_KEPT && read_shrinks() {
+            read.truncate(READ_KEPT);
+            read.shrink_to(READ_KEPT);
+        }
+        out
     })
+}
+
+/// What a thread's read buffer keeps with [`read_shrinks`].
+const READ_KEPT: usize = 8 << 20;
+
+fn read_shrinks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_AUD_READ_SHRINK").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Diagnostics: the levels an entry shows were not all there at its read
@@ -2276,18 +2307,53 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
 /// the layout's slices are not the title's (3D, thick), all or nothing.
 /// `NONE_THERE`: not even the smallest level.
 fn complete_from(address: u64, shape: &Shape) -> u32 {
-    first_complete(shape, |at, len| {
-        crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len
-    })
+    first_complete(shape, |at, len| crate::texture::mapped_prefix((address + at) as *const u8, len as usize))
 }
 
-fn first_complete(shape: &Shape, mapped: impl Fn(u64, u64) -> bool) -> u32 {
-    let there = |pieces: &[(u64, u64)]| pieces.iter().all(|&(at, len)| mapped(at, len));
-    (shape.held..shape.layout.desc.mips.max(shape.held + 1))
-        .find(|&level| match runs(&shape.layout, level) {
-            Some(pieces) => there(&pieces),
-            None => level == shape.held && there(&shape.runs),
-        })
+/// `prefix(at, len)`: how much from `at` on is there with nothing missing
+/// before it. A level's pieces hold those of every smaller one, each from
+/// the start of its slice, so one such answer a slice serves all levels.
+fn first_complete(shape: &Shape, prefix: impl Fn(u64, u64) -> u64) -> u32 {
+    let layout = &shape.layout;
+    let mips = layout.desc.mips;
+    let whole = |pieces: &[(u64, u64)]| pieces.iter().all(|&(at, len)| prefix(at, len) >= len);
+    let Some(finest) = runs(layout, shape.held) else {
+        return if whole(&shape.runs) { shape.held } else { NONE_THERE };
+    };
+    // Of the finest level's one piece, what is there.
+    let first = if let &[(at, len)] = &finest[..] {
+        let there = prefix(at, len);
+        if there >= len {
+            return shape.held;
+        }
+        if there == 0 {
+            return NONE_THERE;
+        }
+        Some(there)
+    } else {
+        None
+    };
+    // Slices of which the finest level is the whole memory in one piece are
+    // asked again one by one, from the next level on.
+    let from = if finest.len() == 1 { shape.held + 1 } else { shape.held };
+    if from >= mips {
+        return NONE_THERE;
+    }
+    let Some(pieces) = runs(layout, from) else { return NONE_THERE };
+    let mut least = u64::MAX;
+    for (i, &(at, len)) in pieces.iter().enumerate() {
+        let there = match first {
+            // The first slice's own answer.
+            Some(there) if i == 0 && at == 0 => there,
+            _ => prefix(at, len.min(least)),
+        };
+        least = least.min(there);
+        if least == 0 {
+            return NONE_THERE;
+        }
+    }
+    (from..mips)
+        .find(|&level| runs(layout, level).is_some_and(|pieces| pieces[0].1 <= least))
         .unwrap_or(NONE_THERE)
 }
 
@@ -2502,20 +2568,22 @@ fn filled_watch() {
         if !retry_needed(present, hosted.queued.load(Relaxed), || complete_from(address, &shape)) {
             return false;
         }
-        let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
-        with_registry(|r| {
+        let one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+        let shards = texture_shards();
+        let named = with_registry(|r| {
             if !r.entries.get(&address).is_some_and(|e| e.serial == watch.serial && Arc::ptr_eq(&e.hosted, &hosted))
                 || hosted.queued.load(Relaxed) != 0
                 || hosted.present.load(Relaxed) != present
                 || lacking().entries.get(&address) != Some(&watch)
             {
-                return;
+                return 0;
             }
             FILLED[2].fetch_add(1, Relaxed);
             let late = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
-            let shards = texture_shards();
-            with_queue(|q| q.enqueue(late, frame, shards));
+            with_queue(|q| q.enqueue(late, frame, shards))
         });
+        drop(one);
+        wake(shards, named);
         true
     });
     if let Some(last) = last {
@@ -2603,7 +2671,8 @@ pub(crate) fn placed(view: &View) {
     // (Thousands a second while the title streams: the profile's long
     // frames are runs of these.)
     let _zone = larp_tracy::zone!("texture events: a view placed");
-    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+    let one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut named = 0;
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let address = address(desc);
@@ -2734,9 +2803,10 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         let late = Late::new(hosted, shape, address, ReadBy::Either);
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
-        let shards = texture_shards();
-        with_queue(|q| q.enqueue(late, frame, shards));
+        named = with_queue(|q| q.enqueue(late, frame, texture_shards()));
     });
+    drop(one);
+    wake(texture_shards(), named);
     #[cfg(not(feature = "diagnostics"))]
     let _ = others;
     #[cfg(feature = "diagnostics")]
@@ -3466,7 +3536,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold 
         };
         let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
         if note == Some(None) {
-            VIEW_UNNOTED.fetch_add(1, Relaxed);
+            diagnostico::soma(&VIEW_UNNOTED, 1);
         }
         let (early, keep) = exposure(&new, class, young);
         if !keep {
@@ -3827,15 +3897,21 @@ pub(crate) fn slot_freed(handle: u64) {
         }
         let showed = shows.or(lingering);
         // Under the registry's lock: a making judges the slot under it too.
-        let mut freed = freed();
-        if freed.contains_key(&handle) {
-            // Freed again while held back from the pool: the title freed
-            // it twice (must be 0).
-            add(FREED_RENEWED, 1);
-        } else if let Some(hosted) = &showed {
-            freed.insert(handle, Freed { began, frame, showed: hosted.clone() });
-            FREED_COUNT.fetch_add(1, Relaxed);
-            add(FREED_BEGUN, 1);
+        // Most freed slots showed nothing of the registry and none is held:
+        // then the lock would find nothing. (Entries are made only here,
+        // under the registry's lock, so a count of 0 read here is exact
+        // for this handle.)
+        if showed.is_some() || FREED_COUNT.load(Relaxed) > 0 {
+            let mut freed = freed();
+            if freed.contains_key(&handle) {
+                // Freed again while held back from the pool: the title freed
+                // it twice (must be 0).
+                add(FREED_RENEWED, 1);
+            } else if let Some(hosted) = &showed {
+                freed.insert(handle, Freed { began, frame, showed: hosted.clone() });
+                FREED_COUNT.fetch_add(1, Relaxed);
+                add(FREED_BEGUN, 1);
+            }
         }
         showed.is_some()
     });
@@ -4171,13 +4247,14 @@ pub(crate) fn ours(at: usize, len: usize) {
     }
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
-        with_registry(|r| {
+        let shards = texture_shards();
+        let named = with_registry(|r| {
             let hit = r.meeting(start, end);
             if hit.is_empty() {
-                return;
+                return 0;
             }
-            let shards = texture_shards();
             with_queue(|q| {
+                let mut named = 0;
                 for a in hit {
                     let Some(e) = r.entries.get(&a) else { continue };
                     add(OWN_WRITES, 1);
@@ -4191,10 +4268,12 @@ pub(crate) fn ours(at: usize, len: usize) {
                         format!("write {start:#x}+{:#x}", end - start),
                     );
                     let late = Late::new(e.hosted.clone(), e.shape.clone(), a, ReadBy::DrainOnly);
-                    q.enqueue(late, crate::frame::current(), shards);
+                    named |= q.enqueue(late, crate::frame::current(), shards);
                 }
-            });
+                named
+            })
         });
+        wake(shards, named);
     }
 }
 
@@ -4313,11 +4392,11 @@ const KEPT_OPEN: u64 = 2;
 struct Objects {
     filled: BTreeMap<u64, Filled>,
     /// By resource.
-    fed: std::collections::HashMap<usize, Fed>,
+    fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
-    open: std::collections::HashMap<usize, Open>,
+    open: crate::host::FastMap<usize, Open>,
     /// Each video player's set at its last write-back.
-    last_set: std::collections::HashMap<usize, u32>,
+    last_set: crate::host::FastMap<usize, u32>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: std::collections::HashMap<usize, Seen>,
@@ -4978,6 +5057,13 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
                 );
             }
             return;
+        }
+        // The decoder makes the next frames from this one, and reading the
+        // card's memory is slow.
+        for at in [at, address as usize] {
+            crate::atalho::video(at, || {
+                Some(crate::resource::texture_layout(&found[0].desc)?.planes.first()?.layout.size as usize)
+            });
         }
         if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
             add(VIDEO_PLANES, 1);
@@ -6962,7 +7048,7 @@ mod registry_tests {
             .map(|address| Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either));
         let mut queue = Queue::default();
         for late in &events {
-            queue.enqueue(late.clone(), 0, &shards);
+            let _ = queue.enqueue(late.clone(), 0, &shards);
         }
         assert_eq!(queue.uploads.len(), events.len());
         for (pending, event) in queue.uploads.iter().zip(&events) {
@@ -6989,7 +7075,7 @@ mod registry_tests {
             for i in 0..16 {
                 let address = 0x1000_0000 + i * 0x1_0000;
                 let late = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
-                queue.enqueue(late, 0, &shards);
+                let _ = queue.enqueue(late, 0, &shards);
             }
             assert_eq!(hosted.queued.load(Relaxed), 16);
             assert_eq!(queue.uploads.len(), 16);
@@ -7070,8 +7156,8 @@ mod registry_tests {
         };
         let mut queue = Queue::default();
         let shards = [Arc::new(Shard::default())];
-        queue.enqueue(event(2, ReadBy::DrainOnly), 0, &shards); // ours
-        queue.enqueue(event(1, ReadBy::Either), 0, &shards); // placed
+        let _ = queue.enqueue(event(2, ReadBy::DrainOnly), 0, &shards); // ours
+        let _ = queue.enqueue(event(1, ReadBy::Either), 0, &shards); // placed
         let ours = &queue.uploads[0].late;
         let placed = &queue.uploads[1].late;
         assert_eq!(lock(&shards[0].waiting).len(), 2);
@@ -8025,13 +8111,58 @@ mod filled_tests {
         assert!(!placed_mip_changed(2, NONE_THERE, 7, 7));
     }
 
+    /// One answer a slice gives the level that asking level by level gave.
+    #[test]
+    fn the_first_complete_level_is_that_of_asking_each_level() {
+        const BLOCK: u64 = 64 << 10;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut some = [0u32; 3];
+        for (slices, held) in [(1u32, 0), (1, 1), (1, 3), (6, 0), (6, 1), (6, 2)] {
+            let key = [3, 0, 0, 0, 1024, 0, 1024, 0x70000 | slices, 28, 1, 0, 1, 0, 0];
+            let shape = make_shape(&key, held, held > 0).unwrap();
+            let blocks = shape.layout.size.div_ceil(BLOCK).max(1);
+            for round in 0..400 {
+                // The start there, then a hole or a few, or nothing at all.
+                let map: Vec<bool> = (0..blocks)
+                    .map(|b| {
+                        seed = (seed ^ (seed << 13)) ^ ((seed ^ (seed << 13)) >> 7);
+                        seed ^= seed << 17;
+                        match round % 4 {
+                            0 => b < seed % (blocks + 1),
+                            1 => seed % 16 != 0,
+                            2 => seed % 200 != 0,
+                            _ => b % (blocks / u64::from(slices)).max(1) < round / 4,
+                        }
+                    })
+                    .collect();
+                let there = |at: u64, len: u64| {
+                    let mut to = at;
+                    while to < at + len && map.get((to / BLOCK) as usize).copied().unwrap_or(false) {
+                        to = (to / BLOCK + 1) * BLOCK;
+                    }
+                    to.min(at + len) - at
+                };
+                let whole = |pieces: &[(u64, u64)]| pieces.iter().all(|&(at, len)| there(at, len) >= len);
+                let each = (shape.held..shape.layout.desc.mips.max(shape.held + 1))
+                    .find(|&level| match super::runs(&shape.layout, level) {
+                        Some(pieces) => whole(&pieces),
+                        None => level == shape.held && whole(&shape.runs),
+                    })
+                    .unwrap_or(NONE_THERE);
+                assert_eq!(first_complete(&shape, there), each, "{slices} slices from level {held}, round {round}");
+                some[if each == NONE_THERE { 0 } else if each == shape.held { 1 } else { 2 }] += 1;
+            }
+        }
+        assert!(some.iter().all(|&n| n > 0), "{some:?}");
+    }
+
     #[test]
     fn every_permanent_watch_including_late_tail_is_polled_within_one_rotation() {
         // A linear texture whose coarse levels arrive ahead of the top mip.
         let key = [3, 0, 0, 0, 1024, 0, 1024, 0x70001, 28, 1, 0, 1, 0, 0];
         let shape = make_shape(&key, 0, false).unwrap();
         let coarse = shape.layout.bytes_from(1);
-        let present = first_complete(&shape, |at, len| at + len <= coarse);
+        let present = first_complete(&shape, |at, len| coarse.saturating_sub(at).min(len));
         assert_eq!(present, 1);
         assert!(!retry_needed(NEVER_READ, 0, || unreachable!()));
         assert!(!retry_needed(present, 1, || unreachable!()));
@@ -8051,7 +8182,7 @@ mod filled_tests {
                         watches.after = address;
                         seen.insert(address);
                         let bytes = if late && address == n as u64 { shape.layout.size } else { coarse };
-                        if retry_needed(present, 0, || first_complete(&shape, |at, len| at + len <= bytes)) {
+                        if retry_needed(present, 0, || first_complete(&shape, |at, len| bytes.saturating_sub(at).min(len))) {
                             retries.push(address);
                             assert_ne!(shown_from_levels(0, present, 7), shown_from_levels(0, 0, 7));
                         }

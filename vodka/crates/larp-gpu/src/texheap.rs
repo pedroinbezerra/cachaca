@@ -37,6 +37,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -242,7 +243,64 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
+    TRAFFIC.seen(heaps);
     Some([heaps, taken])
+}
+
+/// The heaps' bytes since the start, taken from the card and given back to
+/// it, by the changes between one ask of [`bytes`] and the next (several a
+/// frame at most, so a heap that goes and one that comes between two asks
+/// are not seen). Whatever emptied a heap counts, not the moves alone.
+struct Traffic {
+    last: AtomicU64,
+    made: AtomicU64,
+    back: AtomicU64,
+}
+
+static TRAFFIC: Traffic = Traffic::new();
+
+impl Traffic {
+    const fn new() -> Traffic {
+        Traffic { last: AtomicU64::new(0), made: AtomicU64::new(0), back: AtomicU64::new(0) }
+    }
+
+    fn seen(&self, heaps: u64) {
+        if self.last.load(Relaxed) == heaps {
+            return;
+        }
+        let before = self.last.swap(heaps, Relaxed);
+        if heaps > before {
+            diagnostico::soma(&self.made, heaps - before);
+        } else {
+            diagnostico::soma(&self.back, before - heaps);
+        }
+    }
+}
+
+/// Bytes of the textures placed anew by [`relocate`] since the start: what
+/// the card copies for the compaction, and the few moves given up after.
+static MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// The looks at the pools that hold sparse heaps ([`compaction_wanted`]),
+/// those that said to move, and the last one's heaps and taken bytes.
+static LOOKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The compaction's cost and gain, beside the card's summary line
+/// (`crate::cardmem`). All since the start but the last look's.
+fn compaction_line() {
+    let mb = |b: &AtomicU64| b.load(Relaxed) >> 20;
+    let [looks, wanted, heaps, taken] = LOOKS.each_ref().map(|c| c.load(Relaxed));
+    tracing::info!(
+        limite_pct = 100.0 / SLACK_SHARE as f32,
+        movidos_mb = mb(&MOVED),
+        devolvidos_a_placa_mb = mb(&TRAFFIC.back),
+        pedidos_a_placa_mb = mb(&TRAFFIC.made),
+        olhadas = looks,
+        olhadas_que_moveram = wanted,
+        ultima_reservados_mb = heaps >> 20,
+        ultima_em_uso_mb = taken >> 20,
+        "compactacao dos blocos de textura"
+    );
 }
 
 /// The heap `texture` was placed in, as a number (never 0); `None` for a
@@ -299,6 +357,7 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
         return None;
     }
     crate::made::at("texture moved to a fuller heap", bytes);
+    diagnostico::soma(&MOVED, bytes);
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
@@ -306,23 +365,33 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// Whether the pools' heaps hold enough free space for their textures to be
 /// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
 /// heaps, `taken` of them in pieces. Past [`COMPACT_SLACK_BLOCKS`] heaps'
-/// worth and a quarter of the heaps, the free space is stranded in heaps
-/// that hold a few textures each. With the card past its target
-/// (`card_over`), the quarter is not waited for: the streaming pressure
+/// worth and a share of the heaps ([`SLACK_SHARE`]), the free space is
+/// stranded in heaps that hold a few textures each. With the card past its
+/// target (`card_over`), the share is not waited for: the streaming pressure
 /// thins textures then. Only past the budget do we accept two blocks
 /// of slack, leaving one spare after reclaiming a whole block.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
-    compaction_wanted_with(heaps, taken, block, card_over, || {
+    let wanted = compaction_wanted_with(heaps, taken, block, card_over, SLACK_SHARE, || {
         crate::cardmem::figures().is_some_and(|f| f.over_budget())
-    })
+    });
+    diagnostico::soma(&LOOKS[0], 1);
+    diagnostico::soma(&LOOKS[1], wanted.into());
+    LOOKS[2].store(heaps, Relaxed);
+    LOOKS[3].store(taken, Relaxed);
+    wanted
 }
+
+/// The free space waited for with the card under its target, as one part in
+/// this many of the heaps.
+const SLACK_SHARE: u64 = 8;
 
 fn compaction_wanted_with(
     heaps: u64,
     taken: u64,
     block: u64,
     card_over: bool,
+    share: u64,
     over_budget: impl FnOnce() -> bool,
 ) -> bool {
     let free = heaps.saturating_sub(taken);
@@ -330,7 +399,7 @@ fn compaction_wanted_with(
         return false;
     }
     if free >= block * COMPACT_SLACK_BLOCKS {
-        return card_over || free * 4 >= heaps;
+        return card_over || free * share >= heaps;
     }
     // The caller reports crossing the target. Only query the budget in
     // the narrow range where the answer changes the decision.
@@ -344,14 +413,17 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|([count, pooled, all, _], _)| [count, pooled, all])
+    sample_blocks(ALLOCATOR.get()?.as_ref()).map(|([count, pooled, all, _], _)| [count, pooled, all])
 }
 
 /// [Block bytes, allocated bytes] in pool_for order: medium, targets, 4 KiB, large, huge.
 pub(crate) type PoolBytes = [[u64; 2]; 5];
 
 /// Sample the pool pairs alongside the totals, without a second statistics walk.
+/// For the card's summary line, which the compaction's goes with.
 pub(crate) fn block_usage() -> Option<([u64; 4], PoolBytes)> {
+    compaction_line();
+    crate::atalho::linha();
     sample_blocks(ALLOCATOR.get()?.as_ref())
 }
 
@@ -370,6 +442,9 @@ fn sample_blocks(allocator: Option<&Allocator>) -> Option<([u64; 4], PoolBytes)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EIGHTH: u64 = SLACK_SHARE;
+    const QUARTER: u64 = 4;
 
     #[test]
     fn missing_allocator_has_no_pool_sample() {
@@ -429,20 +504,43 @@ mod tests {
         assert!(!super::compaction_wanted(20 * B, 19 * B, B, false));
         // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
         assert!(super::compaction_wanted(37 * B, 16 * B, B, false));
-        // Three heaps free of forty: under a quarter.
+        // Three heaps free of forty: under an eighth.
         assert!(!super::compaction_wanted(40 * B, 37 * B, B, false));
         // No heaps, or an allocator not made.
         assert!(!super::compaction_wanted(0, 0, B, false));
         assert!(!super::compaction_wanted(10 * B, 0, 0, false));
     }
 
+    #[test]
+    fn an_eighth_free_is_enough_and_the_blocks_of_slack_still_are_needed() {
+        const B: u64 = 64 << 20;
+        let wanted = |heaps: u64, free: u64, share| compaction_wanted_with(heaps, heaps - free, B, false, share, || unreachable!());
+        // 40 heaps with five free: an eighth, under a quarter.
+        assert!(wanted(40 * B, 5 * B, EIGHTH));
+        assert!(!wanted(40 * B, 5 * B - 1, EIGHTH));
+        assert!(!wanted(40 * B, 5 * B, QUARTER));
+        assert!(wanted(40 * B, 10 * B, QUARTER));
+        // Few heaps: half of them free, but under three heaps' worth.
+        assert!(!wanted(5 * B, 3 * B - 1, EIGHTH));
+        assert!(wanted(5 * B, 3 * B, EIGHTH));
+    }
+
+    #[test]
+    fn heaps_that_come_and_go_are_told_apart() {
+        let t = Traffic::new();
+        for heaps in [0, 64, 192, 192, 128, 0, 64] {
+            t.seen(heaps);
+        }
+        assert_eq!((t.made.load(Relaxed), t.back.load(Relaxed)), (256, 192));
+    }
+
     // LarpCity PR #5691: heap compaction.
     #[test]
     fn past_the_cards_target_the_slack_alone_decides() {
         const B: u64 = 32 << 20;
-        // 31 heaps with 182 MB free: under a quarter, taken only when the card is over.
+        // 31 heaps with 182 MB free: under a quarter, taken then only when the card is over.
         let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
-        assert!(!super::compaction_wanted(heaps, taken, B, false));
+        assert!(!compaction_wanted_with(heaps, taken, B, false, QUARTER, || unreachable!()));
         assert!(super::compaction_wanted(heaps, taken, B, true));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
     }
@@ -450,14 +548,14 @@ mod tests {
     #[test]
     fn two_blocks_of_slack_trigger_compaction_only_past_budget() {
         const B: u64 = BLOCK_COMPACT;
-        let wanted = |free, over_budget| compaction_wanted_with(40 * B, 40 * B - free, B, true, || over_budget);
+        let wanted = |free, over_budget| compaction_wanted_with(40 * B, 40 * B - free, B, true, EIGHTH, || over_budget);
         assert!(!wanted(2 * B - 1, true));
         assert!(wanted(2 * B, true));
         assert!(!wanted(2 * B, false));
         assert!(!wanted(3 * B - 1, false));
         assert!(wanted(3 * B, false));
-        assert!(!compaction_wanted_with(8 * B, 6 * B, B, false, || unreachable!()));
-        assert!(compaction_wanted_with(12 * B, 9 * B, B, false, || unreachable!()));
+        assert!(!compaction_wanted_with(8 * B, 6 * B, B, false, EIGHTH, || unreachable!()));
+        assert!(compaction_wanted_with(12 * B, 9 * B, B, false, QUARTER, || unreachable!()));
     }
 
     unsafe extern "C" {
@@ -576,8 +674,8 @@ mod tests {
         let block = select_block_size(None, Some(launch));
         assert_eq!(block, BLOCK);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
-        assert!(!compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || false));
-        assert!(compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || true));
+        assert!(!compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, EIGHTH, || false));
+        assert!(compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, EIGHTH, || true));
     }
 
     #[test]

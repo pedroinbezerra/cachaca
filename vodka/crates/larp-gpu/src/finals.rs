@@ -36,6 +36,7 @@
 //! are checksummed again; a difference is counted and said once per range,
 //! with the title's callers of the event that made the range final.
 
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
 use std::sync::{Arc, Mutex, RwLock};
@@ -517,6 +518,12 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     if !touches(from, to) {
         return;
     }
+    // A chunk given back was placed, as a rule: the write lock at once,
+    // which looks again before it changes anything.
+    if matches!(why, Ended::Released | Ended::ReleasedInMap) {
+        gone_for(&FINALS.remove_overlapping(from, to), why);
+        return;
+    }
     let map = finals();
     if !has_overlapping(&map.map, from, to) {
         return;
@@ -720,6 +727,33 @@ pub(crate) enum Path {
     BySize,
 }
 
+/// Whether one final range covers `[from, to)`, the copy holds those bytes
+/// at its generation and nothing else it holds begins inside: then
+/// [`refresh`] would change nothing, with no `Arc` taken and nothing
+/// allocated.
+fn held_whole(held: &Held, from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    // (Its lock is let go before the copy's is taken.)
+    let found = finals()
+        .map
+        .range(..to)
+        .next_back()
+        .and_then(|(_, f)| (f.start <= from && f.end >= to).then_some((f.start, f.generation)));
+    let Some((start, generation)) = found else {
+        return false;
+    };
+    let h = held.lock();
+    let Some((held_at, parts)) = h.get(&start) else {
+        return false;
+    };
+    let part = parts.get(parts.partition_point(|&(_, end)| end <= from));
+    *held_at == generation
+        && part.is_some_and(|&(x, y)| x <= from && y >= to)
+        && h.range(from..to).all(|(&s, _)| s == start)
+}
+
 /// Brings `[from, to)` of a host copy up to date as far as final ranges
 /// go: the parts of final ranges the copy does not hold at their current
 /// generation are copied with `copy` (from title memory into the copy,
@@ -734,16 +768,23 @@ pub(crate) fn refresh(
     to: usize,
     path: Path,
     mut copy: impl FnMut(usize, usize) -> usize,
-) -> Option<(Vec<(usize, usize)>, usize)> {
+) -> Option<(SmallVec<[(usize, usize); 4]>, usize)> {
     if !touches(from, to) {
         return None;
     }
-    let finals = overlapping(&finals().map, from, to);
+    // (Diagnostics count what is passed over: the whole walk.)
+    if !cfg!(feature = "diagnostics") && held_whole(held, from, to) {
+        return Some((SmallVec::new(), 0));
+    }
+    // ([`overlapping`], with no allocation for the few there are.)
+    let mut finals: SmallVec<[Arc<Final>; 4]> =
+        finals().map.range(..to).rev().take_while(|(_, f)| f.end > from).map(|(_, f)| f.clone()).collect();
+    finals.reverse();
     if finals.is_empty() {
         return None;
     }
-    let mut plain = Vec::new();
-    let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
+    let mut plain = SmallVec::new();
+    let mut upload: SmallVec<[(usize, usize, &Arc<Final>); 4]> = SmallVec::new();
     #[cfg(feature = "diagnostics")]
     let mut passed: Vec<&Arc<Final>> = Vec::new();
     #[cfg(feature = "diagnostics")]
@@ -751,10 +792,17 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        // (Only those are looked at, not all the copy holds.)
+        let stale: SmallVec<[usize; 4]> = h
+            .range(from..to.max(from))
+            .filter(|&(&start, &(generation, _))| {
+                !finals.iter().any(|f| f.start == start && f.generation == generation)
+            })
+            .map(|(&start, _)| start)
+            .collect();
+        for start in stale {
+            h.remove(&start);
+        }
         let mut at = from;
         for f in &finals {
             let (a, b) = (f.start.max(from), f.end.min(to));
@@ -1162,6 +1210,30 @@ mod tests {
             #[cfg(feature = "diagnostics")]
             check: Default::default(),
         })
+    }
+
+    #[test]
+    fn held_whole_only_when_nothing_would_change() {
+        // Far from the addresses of the other tests of the global table.
+        let base = 0x7a00_0000_0000;
+        let f = make_final(Class::Streamed, base, base + 0x1000, base, u64::MAX - 7);
+        FINALS.insert_replacing(f.clone());
+        let held = Held::default();
+        assert!(!held_whole(&held, base + 16, base + 32));
+        held.lock().insert(base, (f.generation, vec![(base, base + 0x800)]));
+        assert!(held_whole(&held, base + 16, base + 32));
+        assert!(held_whole(&held, base, base + 0x800));
+        // Not all held, not all final, and nothing asked.
+        assert!(!held_whole(&held, base + 0x700, base + 0x900));
+        assert!(!held_whole(&held, base + 0xff0, base + 0x1010));
+        assert!(!held_whole(&held, base + 16, base + 16));
+        // An entry of an ended range inside what is asked is to be removed.
+        held.lock().insert(base + 0x100, (1, Vec::new()));
+        assert!(!held_whole(&held, base, base + 0x800));
+        assert!(held_whole(&held, base, base + 0x100));
+        held.lock().get_mut(&base).unwrap().0 -= 1;
+        assert!(!held_whole(&held, base, base + 0x100));
+        FINALS.remove_overlapping(base, base + 0x1000);
     }
 
     #[test]

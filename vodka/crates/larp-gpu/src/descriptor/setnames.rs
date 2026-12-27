@@ -29,9 +29,12 @@ pub(super) fn is_name(generation: u32, payload: u64) -> bool {
 /// a shape while the switch is set).
 pub(super) const FRAMED_SHAPE: u32 = (super::SHAPES - 1) as u32;
 const RING_BITS: u32 = 20;
-/// The ring starts at 262,144 slots and doubles up to this limit.
+/// The ring starts at [`START`] slots and doubles up to this limit.
 const RING: usize = 1 << RING_BITS;
-static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 18);
+/// The cursor goes round the whole ring, so every slot below the limit is
+/// touched: it starts small and grows only while no slot is idle.
+const START: usize = 1 << 14;
+static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(START);
 const EPOCH_BITS: u32 = PLACED_ADDRESS_BITS - RING_BITS;
 const EPOCH_MASK: u64 = (1 << EPOCH_BITS) - 1;
 const WRITING: u64 = 1 << EPOCH_BITS;
@@ -147,7 +150,10 @@ pub(super) fn name(view: &View) -> Option<u64> {
             if limit >= RING {
                 break;
             }
-            let _ = LIMIT.compare_exchange(limit, limit * 2, Relaxed, Relaxed);
+            if LIMIT.compare_exchange(limit, limit * 2, Relaxed, Relaxed).is_ok() {
+                // Straight to the new slots: the old ones are all busy.
+                CURSOR.store(limit as u64, Relaxed);
+            }
         }
         let idx = CURSOR.fetch_add(1, Relaxed) as usize % LIMIT.load(Relaxed);
         if let Some(epoch) = page(idx / PAGE)[idx % PAGE].write(now, &words) {
@@ -214,6 +220,16 @@ pub(super) fn recurring(h: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_with_more_names_than_the_ring_starts_with_grows_it() {
+        let view = View::Placed(false, [1; 14], [2; 16]);
+        for _ in 0..3 * START {
+            let name = name(&view).expect("the ring grows");
+            assert!(super::view(name).is_some());
+        }
+        assert!(LIMIT.load(Relaxed) >= 3 * START);
+    }
 
     #[test]
     fn recent_reads_extend_slot_life_and_recycling_invalidates_the_old_epoch() {

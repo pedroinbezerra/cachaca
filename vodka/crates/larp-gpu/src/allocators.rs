@@ -80,7 +80,7 @@ struct State {
 
 impl Drop for Pooled {
     fn drop(&mut self) {
-        COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        diagnostico::tira(&COUNTS[ALIVE], 1);
     }
 }
 
@@ -179,7 +179,7 @@ fn free(pooled: Arc<Pooled>) {
         // Every list recorded from it has landed (no lease is out), which is
         // all D3D12 asks before an allocator's release. The last reference
         // goes with `pooled` here or with the lease that called.
-        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        diagnostico::soma(&COUNTS[RETIRED], 1);
         return;
     }
     // SAFETY: every list recorded from it since its reset gave its lease
@@ -187,7 +187,7 @@ fn free(pooled: Arc<Pooled>) {
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
-    COUNTS[RESET].fetch_add(1, Relaxed);
+    diagnostico::soma(&COUNTS[RESET], 1);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
@@ -305,7 +305,7 @@ fn open_with<T>(
             Ok(p)
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
-    COUNTS[LISTS].fetch_add(1, Relaxed);
+    diagnostico::soma(&COUNTS[LISTS], 1);
     let made = with(&lease.pooled.allocator)?;
     Ok((lease, made))
 }
@@ -319,7 +319,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     state.leases += 1;
     if state.frame != frame {
         state.frame = frame;
-        COUNTS[USED].fetch_add(1, Relaxed);
+        diagnostico::soma(&COUNTS[USED], 1);
     }
     true
 }
@@ -337,7 +337,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
+            diagnostico::soma(&COUNTS[ALIVE], 1);
             Arc::new(Pooled {
                 allocator,
                 kind,
@@ -391,7 +391,7 @@ static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
 pub(crate) fn skipped() {
-    COUNTS[SKIPPED].fetch_add(1, Relaxed);
+    diagnostico::soma(&COUNTS[SKIPPED], 1);
 }
 
 /// Since the last report (diagnostics): host lists sent that hold no work

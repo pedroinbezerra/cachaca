@@ -102,6 +102,7 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// is lower. Call before the title runs.
 pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
+    larp_d3d::criador::limita(budget.unwrap_or(0));
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
@@ -226,7 +227,7 @@ fn capped_budget(system: u64, asked: u64) -> u64 {
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
-    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    crate::host::host().and_then(|h| h.video_memory_local()).map(|[system, used]| Figures {
         budget: effective_budget(system),
         system,
         used,
@@ -274,7 +275,7 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 /// (LarpCity PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
-    BAND_CALLS.fetch_add(1, Relaxed);
+    diagnostico::soma(&BAND_CALLS, 1);
     texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
 }
 
@@ -500,10 +501,13 @@ pub(crate) fn pressure_tick(frame: u64) {
              chooses); the nearest keep their detail longest"
         );
     }
-    if let Some((f, interval)) = window.observe(frame, card, refused) {
+    if diagnostico::ligado()
+        && let Some((f, interval)) = window.observe(frame, card, refused)
+    {
         let level = p.level;
         drop(g);
-        summary(level, used, budget, refused, f, interval);
+        // (Asking for the process's memory takes some 25 ms under Wine: never on the thread that presents.)
+        std::thread::spawn(move || summary(level, used, budget, refused, f, interval));
     }
 }
 
@@ -552,7 +556,7 @@ fn pool_free_mb(pools: crate::texheap::PoolBytes) -> [u64; 5] {
     pools.map(|[heap, taken]| heap.saturating_sub(taken) >> 20)
 }
 
-/// The card's memory in one line, in every build: the use against the
+/// The card's memory in one line, in developer mode (`diagnostico`): the use against the
 /// budget and target, the streamed textures' heaps and what they hold, the
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
 /// figures a run on a small card is judged by.
@@ -578,6 +582,13 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let rt = crate::rt::memory();
     let [kept_near, kept_far, kept_farther, kept_in] = crate::mips::kept_found();
     let [geometry_live, geometry_steps] = crate::pieces::live();
+    let (mut pool_of, mut pool_in_ram) = (0u64, 0u64);
+    if diagnostico::ligado() {
+        for (from, to) in crate::regions::pool_ranges() {
+            pool_of += (to - from) as u64;
+            pool_in_ram += crate::texture::resident_bytes(from, to - from);
+        }
+    }
     #[cfg(windows)]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
@@ -625,6 +636,14 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         // Logical copies overlap their physical heaps. Never add these gauges.
         copies_owned_mb = mb(crate::shadow::owned_copies()[1] + crate::shadow::uploaded_copies()[1]),
+        copies_only_card_mb = mb(crate::shadow::owned_copies()[1] - crate::shadow::taken_copies()[1].min(crate::shadow::owned_copies()[1])),
+        copies_taken_mb = mb(crate::shadow::taken_copies()[1]),
+        copies_uploaded_mb = mb(crate::shadow::uploaded_copies()[1]),
+        copies_uploaded_n = crate::shadow::uploaded_copies()[0],
+        copies_live_mb = mb(crate::shadow::LIVE[1].load(Relaxed)),
+        // Title memory of the alias pool that takes room in RAM all the same.
+        pool_mb_of = mb(pool_of),
+        pool_in_ram_mb = mb(pool_in_ram),
         copies_mapped_win_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
         copies_slab_live_mb = mb(slab_live),
         copies_slab_kept_mb = mb(slab_kept),
@@ -810,17 +829,24 @@ fn placement_room() -> u64 {
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
-    // By the first usable figures, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: OnceLock<bool> = OnceLock::new();
-    ASKED.unwrap_or_else(|| cached_tight_budget(&BY_BUDGET, figures))
+    SHARE_ASKED.unwrap_or_else(|| cached_tight_budget(&SHARE_BY_BUDGET, figures))
 }
+
+/// Whether [`share_pool`] has been decided, and as no: without asking the
+/// figures.
+pub(crate) fn share_pool_settled_off() -> bool {
+    SHARE_ASKED.or_else(|| SHARE_BY_BUDGET.get().copied()) == Some(false)
+}
+
+static SHARE_ASKED: std::sync::LazyLock<Option<bool>> =
+    std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+/// By the first usable figures, and then for the run: the budget moves while
+/// the title runs, and a pool laid out is not taken apart.
+static SHARE_BY_BUDGET: OnceLock<bool> = OnceLock::new();
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
@@ -865,7 +891,7 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
-    COUNT[what].fetch_add(n, Relaxed);
+    diagnostico::soma(&COUNT[what], n);
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with

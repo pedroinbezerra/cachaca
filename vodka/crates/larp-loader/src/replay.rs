@@ -155,10 +155,14 @@ extern "C" fn end_dirty(entry: *const Entry) {
 macro_rules! run {
     () => {
         "
-        lea rsi, [rbp + 0x30]
-        lea rdi, [rsp + 0x20]
-        mov ecx, 8
-        rep movsq
+        movups xmm4, [rbp + 0x30]
+        movups xmm5, [rbp + 0x40]
+        movups [rsp + 0x20], xmm4
+        movups [rsp + 0x30], xmm5
+        movups xmm4, [rbp + 0x50]
+        movups xmm5, [rbp + 0x60]
+        movups [rsp + 0x40], xmm4
+        movups [rsp + 0x50], xmm5
         mov rcx, [rsp + 0x80]
         mov rdx, [rsp + 0x88]
         mov r8, [rsp + 0x90]

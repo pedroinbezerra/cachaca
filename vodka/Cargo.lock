@@ -195,6 +195,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "diagnostico"
+version = "0.1.0"
+
+[[package]]
 name = "fast-bcpack"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -249,6 +253,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "diagnostico",
  "larp-core",
  "larp-game",
  "larp-gpu",
@@ -279,6 +284,7 @@ name = "larp-d3d"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "diagnostico",
  "larp-vk",
  "miniz_oxide",
  "windows",
@@ -322,6 +328,7 @@ dependencies = [
  "ash",
  "blake3",
  "cc",
+ "diagnostico",
  "larp-d3d",
  "larp-formats",
  "larp-overlay",
@@ -340,6 +347,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "diagnostico",
  "larp-core",
  "larp-deflate",
  "larp-formats",

@@ -15,6 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod vagas;
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
@@ -22,8 +23,8 @@ pub mod framewaits;
 pub use vendor::under_wine;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod ajuste;
 mod allocators;
-mod alternar;
 mod dentro;
 mod askwhy;
 mod texheap;
@@ -44,6 +45,7 @@ pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
+pub mod atalho;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
@@ -113,6 +115,7 @@ mod memory;
 mod shadow;
 mod safecopy;
 mod staging;
+mod naplaca;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]
@@ -209,11 +212,7 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
-pub use watch::{
-    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
-    title_memory_remapping,
-    title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
-};
+pub use watch::{windows_asked, ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short, window_asked};
 
 fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {

@@ -196,7 +196,7 @@ static POLLED: AtomicU64 = AtomicU64::new(0);
 
 /// Only `debug!` lines read what is counted here.
 fn off() -> bool {
-    !cfg!(test) && !tracing::enabled!(tracing::Level::DEBUG)
+    !diagnostico::ligado() || !cfg!(test) && !tracing::enabled!(tracing::Level::DEBUG)
 }
 
 fn stats() -> MutexGuard<'static, Stats> {

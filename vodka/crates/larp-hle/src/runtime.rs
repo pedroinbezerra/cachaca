@@ -182,6 +182,11 @@ pub fn set_title(title: Title) {
     *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
 }
 
+/// The running title's id alone, without cloning its texts.
+pub fn title_id() -> u32 {
+    TITLE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |t| t.id)
+}
+
 /// The running title; the default (id 0, no storage) until set.
 pub fn title() -> Title {
     TITLE

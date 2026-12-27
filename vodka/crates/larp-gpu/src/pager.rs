@@ -222,7 +222,15 @@ struct WarmPool {
     by_order: [VecDeque<WarmBlock>; MAX_ORDER + 1],
     next_age: u64,
     bytes: u64,
+    /// How many of an order's newest blocks a take looks through for one
+    /// already committed to its size ([`same_size_look`]).
+    look: usize,
 }
+
+/// The blocks looked at for one of the size asked. A block of another size
+/// costs a commit under both locks or a decommit, and the faults of the
+/// pages given back; a look costs a few nanoseconds.
+const SAME_SIZE_LOOK: usize = 64;
 
 struct WarmBlock {
     page: u32,
@@ -238,8 +246,12 @@ impl WarmPool {
         self.bytes += u64::from(committed) * PAGE as u64;
     }
 
-    fn pop_for(&mut self, order: usize) -> Option<WarmBlock> {
-        let block = self.by_order[order].pop_back()?;
+    /// The newest block of the order committed to exactly `needed` pages,
+    /// or else its newest.
+    fn pop_for(&mut self, order: usize, needed: u32) -> Option<WarmBlock> {
+        let blocks = &mut self.by_order[order];
+        let same = blocks.iter().rev().take(self.look).position(|b| b.committed == needed).unwrap_or(0);
+        let block = blocks.remove(blocks.len().checked_sub(same + 1)?)?;
         self.bytes -= u64::from(block.committed) * PAGE as u64;
         Some(block)
     }
@@ -276,9 +288,18 @@ fn finish_decommits(batch: Option<PendingBatch>) {
     };
     // Record the remaining committed prefix in place. Only a successful
     // whole-block decommit can transfer ownership back to the buddy.
-    for item in &mut batch.items {
-        if State::decommit_at(batch.base, item.page, item.committed) {
-            item.committed = 0;
+    // Neighbours go in one call to the system.
+    batch.items.sort_unstable_by_key(|item| item.page);
+    for run in batch.items.chunk_by_mut(|a, b| a.committed != 0 && b.committed != 0 && a.page + a.committed == b.page) {
+        let pages = run.iter().map(|item| item.committed).sum();
+        if State::decommit_at(batch.base, run[0].page, pages) {
+            run.iter_mut().for_each(|item| item.committed = 0);
+        } else if run.len() > 1 {
+            for item in run {
+                if State::decommit_at(batch.base, item.page, item.committed) {
+                    item.committed = 0;
+                }
+            }
         }
     }
     let mut g = state();
@@ -399,6 +420,10 @@ pub(crate) fn meets_window(at: u64, len: u64) -> bool {
 }
 
 /// Whether `[at, at + len)` lies in the arena (none before [`open`]).
+pub(crate) fn arena_base() -> usize {
+    ARENA.arena().0
+}
+
 pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     let (base, size) = ARENA.arena();
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
@@ -586,7 +611,10 @@ pub fn open(base: usize, len: usize) {
     close_current_arena_locked(&lifecycle);
     {
         let mut g = state();
-        *g = Some(State::new(base, pages));
+        let zona = crate::atalho::abre(base, pages as usize * PAGE);
+        let mut st = State::new(base, zona.map_or(pages, |(at, _)| ((at - base) / PAGE) as u32));
+        st.zona = zona.map(|(at, len)| Box::new(State::da_placa(at, (len / PAGE) as u32)));
+        *g = Some(st);
         ARENA.publish(base, len);
     }
     drop(lifecycle);
@@ -701,6 +729,8 @@ struct Block {
     kind: Kind,
     /// Its first pages that are committed: its chunk's.
     committed: u32,
+    /// Bytes of them past the chunk's end (under 64 KiB).
+    slack: u16,
 }
 
 /// A small page: whether it holds GPU chunks, and which of its 16 slots are
@@ -719,41 +749,245 @@ impl Small {
     }
 }
 
-/// The longest run of free slots in a small page's bitmap: its start and
-/// length.
-fn longest_free(used: u16) -> (u32, u32) {
-    let (mut best, mut at, mut run) = ((0, 0), 0, 0);
-    for slot in 0..16 {
-        if used >> slot & 1 == 0 {
-            if run == 0 {
-                at = slot;
-            }
-            run += 1;
-            if run > best.1 {
-                best = (at, run);
-            }
-        } else {
-            run = 0;
-        }
+/// The longest run of free slots in a small page's bitmap.
+fn longest_free(used: u16) -> u32 {
+    let (mut free, mut run) = (!used, 0);
+    // Each step shortens every run by one slot.
+    while free != 0 {
+        free &= free << 1;
+        run += 1;
     }
-    best
+    run
 }
 
-/// The first run of `n` free slots in a small page's bitmap.
+/// The first run of `n` (1 to 16) free slots in a small page's bitmap.
 fn first_fit(used: u16, n: u32) -> Option<u32> {
-    let mask = ((1u32 << n) - 1) as u16;
-    (0..=16 - n).find(|&slot| used & (mask << slot) == 0)
+    let mut starts = !used;
+    for _ in 1..n {
+        starts &= starts >> 1;
+    }
+    (starts != 0).then(|| starts.trailing_zeros())
 }
+
+/// Pages at multiples of 2^`shift`, asked for the lowest: a bit each, and
+/// over every 64 words a word that says which of them hold any. An ask or a
+/// change touches one word a level (three for 262144 pages).
+struct PageSet {
+    shift: u32,
+    /// How many places there are.
+    places: usize,
+    /// The one word of the highest level.
+    top: u64,
+    /// The levels under it, the pages' own first; made at the first insert.
+    levels: Vec<Vec<u64>>,
+    /// In place of the bits ([`direct_tables`]).
+    tree: Option<BTreeSet<u32>>,
+}
+
+impl PageSet {
+    fn new(pages: u32, shift: u32, direct: bool) -> PageSet {
+        PageSet {
+            shift,
+            places: (pages as usize).div_ceil(1 << shift),
+            top: 0,
+            levels: Vec::new(),
+            tree: (!direct).then(BTreeSet::new),
+        }
+    }
+
+    fn insert(&mut self, page: u32) {
+        if let Some(tree) = &mut self.tree {
+            tree.insert(page);
+            return;
+        }
+        let mut i = (page >> self.shift) as usize;
+        debug_assert!(i < self.places);
+        if self.levels.is_empty() {
+            let mut words = self.places.div_ceil(64);
+            while words > 1 {
+                self.levels.push(vec![0; words]);
+                words = words.div_ceil(64);
+            }
+        }
+        for level in &mut self.levels {
+            let word = &mut level[i / 64];
+            let before = *word;
+            *word |= 1 << (i % 64);
+            if before != 0 {
+                return;
+            }
+            i /= 64;
+        }
+        self.top |= 1 << i;
+    }
+
+    /// Whether `page` was there. Any page may be asked, one past the arena
+    /// too (a block's buddy).
+    fn remove(&mut self, page: u32) -> bool {
+        if let Some(tree) = &mut self.tree {
+            return tree.remove(&page);
+        }
+        let mut i = (page >> self.shift) as usize;
+        // An empty set may have no levels yet.
+        if self.top == 0 || i >= self.places {
+            return false;
+        }
+        if self.levels.first().map_or(self.top, |l| l[i / 64]) >> (i % 64) & 1 == 0 {
+            return false;
+        }
+        for level in &mut self.levels {
+            let word = &mut level[i / 64];
+            *word &= !(1 << (i % 64));
+            if *word != 0 {
+                return true;
+            }
+            i /= 64;
+        }
+        self.top &= !(1 << i);
+        true
+    }
+
+    fn first(&self) -> Option<u32> {
+        if let Some(tree) = &self.tree {
+            return tree.first().copied();
+        }
+        if self.top == 0 {
+            return None;
+        }
+        let mut i = self.top.trailing_zeros() as usize;
+        for level in self.levels.iter().rev() {
+            i = i * 64 + level[i].trailing_zeros() as usize;
+        }
+        Some((i as u32) << self.shift)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.first().is_none()
+    }
+}
+
+/// A record of a page in one word that is never zero.
+trait Packed: Copy {
+    fn pack(self) -> u64;
+    fn unpack(word: u64) -> Self;
+}
+
+/// Set in every packed record.
+const LIVE: u64 = 1 << 63;
+
+impl Packed for Block {
+    fn pack(self) -> u64 {
+        LIVE | u64::from(self.committed)
+            | u64::from(self.order) << 32
+            | u64::from(self.kind == Kind::Gpu) << 40
+            | u64::from(self.slack) << 41
+    }
+
+    fn unpack(word: u64) -> Block {
+        Block {
+            order: (word >> 32) as u8,
+            kind: if word >> 40 & 1 != 0 { Kind::Gpu } else { Kind::Cpu },
+            committed: word as u32,
+            slack: (word >> 41) as u16,
+        }
+    }
+}
+
+impl Packed for Small {
+    fn pack(self) -> u64 {
+        LIVE | u64::from(self.used) | u64::from(self.resting) << 16 | u64::from(self.gpu) << 32
+    }
+
+    fn unpack(word: u64) -> Small {
+        Small { gpu: word >> 32 & 1 != 0, used: word as u16, resting: (word >> 16) as u16 }
+    }
+}
+
+/// A record for each arena page that has one: a word a page, zero for
+/// none. The words come zeroed from the system, so only those near a page
+/// in use take memory.
+struct Table<T> {
+    words: Vec<u64>,
+    /// In place of the words ([`direct_tables`]).
+    tree: Option<BTreeMap<u32, u64>>,
+    #[cfg(test)]
+    live: usize,
+    of: std::marker::PhantomData<T>,
+}
+
+impl<T: Packed> Table<T> {
+    fn new(pages: u32, direct: bool) -> Table<T> {
+        Table {
+            words: if direct { vec![0; pages as usize] } else { Vec::new() },
+            tree: (!direct).then(BTreeMap::new),
+            #[cfg(test)]
+            live: 0,
+            of: std::marker::PhantomData,
+        }
+    }
+
+    fn get(&self, page: u32) -> Option<T> {
+        let word = match &self.tree {
+            Some(tree) => tree.get(&page).copied().unwrap_or(0),
+            None => self.words[page as usize],
+        };
+        (word != 0).then(|| T::unpack(word))
+    }
+
+    /// Puts `word` at `page` (0: none); what was there.
+    fn put(&mut self, page: u32, word: u64) -> Option<T> {
+        let old = match &mut self.tree {
+            Some(tree) if word == 0 => tree.remove(&page).unwrap_or(0),
+            Some(tree) => tree.insert(page, word).unwrap_or(0),
+            None => std::mem::replace(&mut self.words[page as usize], word),
+        };
+        #[cfg(test)]
+        {
+            self.live = self.live + usize::from(word != 0) - usize::from(old != 0);
+        }
+        (old != 0).then(|| T::unpack(old))
+    }
+
+    fn insert(&mut self, page: u32, record: T) -> Option<T> {
+        self.put(page, record.pack())
+    }
+
+    fn remove(&mut self, page: u32) -> Option<T> {
+        self.put(page, 0)
+    }
+
+    /// Every record there is: a walk of the whole table.
+    fn each(&self) -> impl Iterator<Item = T> + '_ {
+        self.words.iter().chain(self.tree.iter().flat_map(|t| t.values())).filter(|&&w| w != 0).map(|&w| T::unpack(w))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.live
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+}
+
+/// The pages of a buffer of the zone in the card's memory.
+const PAGINAS_DO_BLOCO: u32 = (crate::atalho::BLOCO / PAGE) as u32;
 
 /// The buddy allocator over the arena's pages: free blocks by order, each
 /// at a page aligned to its size.
 struct Buddy {
-    free: Vec<BTreeSet<u32>>,
+    free: Vec<PageSet>,
+    /// Of the card's memory: the free pages of each of its buffers. Empty
+    /// for the arena.
+    por_bloco: Vec<u32>,
 }
 
 impl Buddy {
-    fn new(pages: u32, reserved: impl Iterator<Item = u32>) -> Buddy {
-        let mut free = vec![BTreeSet::new(); MAX_ORDER + 1];
+    fn new(pages: u32, reserved: impl Iterator<Item = u32>, direct: bool) -> Buddy {
+        let mut free: Vec<_> = (0..=MAX_ORDER as u32).map(|order| PageSet::new(pages, order, direct)).collect();
         let mut at = 0u32;
         // Cover each free interval between the sorted, already committed pages.
         for end in reserved.chain(std::iter::once(pages)) {
@@ -764,31 +998,55 @@ impl Buddy {
             }
             at = end.saturating_add(1);
         }
-        Buddy { free }
+        Buddy { free, por_bloco: Vec::new() }
+    }
+
+    /// The pages of a block taken or given, on the count of each buffer it
+    /// lies in.
+    fn conta(&mut self, at: u32, order: usize, soma: impl Fn(u32, u32) -> u32) {
+        if self.por_bloco.is_empty() {
+            return;
+        }
+        let (i, pages) = ((at / PAGINAS_DO_BLOCO) as usize, 1u32 << order);
+        for n in &mut self.por_bloco[i..i + pages.div_ceil(PAGINAS_DO_BLOCO) as usize] {
+            *n = soma(*n, pages.min(PAGINAS_DO_BLOCO));
+        }
     }
 
     /// A block of 2^`order` pages: the lowest free one that fits.
     fn take(&mut self, order: usize) -> Option<u32> {
         let (mut k, at) =
-            (order..=MAX_ORDER).filter_map(|k| Some((k, *self.free[k].first()?))).min_by_key(|&(_, at)| at)?;
-        self.free[k].remove(&at);
+            (order..=MAX_ORDER).filter_map(|k| Some((k, self.free[k].first()?))).min_by_key(|&(_, at)| at)?;
+        self.free[k].remove(at);
         while k > order {
             k -= 1;
             self.free[k].insert(at + (1 << k));
         }
+        self.conta(at, order, |n, k| n - k);
         Some(at)
     }
 
     fn give(&mut self, mut at: u32, mut order: usize) {
+        self.conta(at, order, |n, k| n + k);
         while order < MAX_ORDER {
             let buddy = at ^ (1 << order);
-            if !self.free[order].remove(&buddy) {
+            if !self.free[order].remove(buddy) {
                 break;
             }
             at = at.min(buddy);
             order += 1;
         }
         self.free[order].insert(at);
+    }
+
+    /// Any run of `pages` pages, as the blocks it is made of.
+    fn give_run(&mut self, mut at: u32, mut pages: u32) {
+        while pages != 0 {
+            let order = at.trailing_zeros().min(pages.ilog2()).min(MAX_ORDER as u32);
+            self.give(at, order as usize);
+            at += 1 << order;
+            pages -= 1 << order;
+        }
     }
 }
 
@@ -804,11 +1062,11 @@ struct State {
     pages: u32,
     buddy: Buddy,
     /// Live blocks by first page.
-    blocks: BTreeMap<u32, Block>,
+    blocks: Table<Block>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
     /// run (1 to 16) the pages that have it.
-    small: BTreeMap<u32, Small>,
-    runs: [[BTreeSet<u32>; 17]; 2],
+    small: Table<Small>,
+    runs: [[PageSet; 17]; 2],
     /// Shared pages with at least one resting slot, once per page.
     resting_small: Vec<u32>,
     /// Blocks given back while a storage read still wrote them (first
@@ -828,6 +1086,9 @@ struct State {
     pending_decommits: Vec<PendingDecommit>,
     /// Tail start -> prefix returned while its trim was outside STATE.
     trimming: BTreeMap<u32, Option<(u32, usize, u32)>>,
+    /// Its pages are the card's memory (`crate::atalho`).
+    na_placa: bool,
+    zona: Option<Box<State>>,
 }
 
 #[derive(Default)]
@@ -866,6 +1127,24 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Of the zone in the card's memory: the bytes handed out, and those given
+/// back that the card may still read. None while the pager is busy.
+pub(crate) fn zona_em_uso() -> Option<(u64, u64)> {
+    let g = STATE.try_lock().ok()?;
+    let z = g.as_ref()?.zona.as_ref()?;
+    Some((z.counted, z.resting.iter().map(|r| u64::from(r.2) * PAGE as u64).sum()))
+}
+
+/// Once a second: the zone's buffers with nothing handed out in them go
+/// back to the card (`crate::atalho::devolve`), under the pager's lock, so
+/// nothing is handed out there meanwhile. A busy pager is asked the next.
+pub(crate) fn zona_devolve() {
+    let Ok(mut g) = STATE.try_lock() else { return };
+    let Some(z) = g.as_mut().and_then(|s| s.zona.as_mut()) else { return };
+    z.settle_for_take();
+    crate::atalho::devolve(|i| z.buddy.por_bloco.get(i) == Some(&PAGINAS_DO_BLOCO));
 }
 
 /// Skip a busy pager on the host's low-RAM sweep and stage at most 16 calls.
@@ -915,6 +1194,10 @@ impl Drop for State {
 
 impl State {
     fn new(base: usize, pages: u32) -> State {
+        Self::with_tables(base, pages, true)
+    }
+
+    fn with_tables(base: usize, pages: u32, direct: bool) -> State {
         // Reservations are PAGE-aligned. Split at page granularity so even
         // a shifted or smaller window inherits exactly its overlapping pages.
         let mut retired = RETIRED_PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -928,20 +1211,40 @@ impl State {
         State {
             base,
             pages,
-            buddy: Buddy::new(pages, inherited.iter().copied()),
-            blocks: BTreeMap::new(),
-            small: BTreeMap::new(),
-            runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
+            buddy: Buddy::new(pages, inherited.iter().copied(), direct),
+            blocks: Table::new(pages, direct),
+            small: Table::new(pages, direct),
+            runs: std::array::from_fn(|_| std::array::from_fn(|_| PageSet::new(pages, 0, direct))),
             resting_small: Vec::new(),
             resting: Vec::new(),
             inherited,
             counted: 0,
             arena_gen: ARENA_GEN.fetch_add(1, Ordering::AcqRel),
-            warm: WarmPool::default(),
+            warm: WarmPool { look: SAME_SIZE_LOOK, ..WarmPool::default() },
             warm_cap: WARM_CAP_NORMAL,
             pending_decommits: Vec::new(),
             trimming: BTreeMap::new(),
+            na_placa: false,
+            zona: None,
         }
+    }
+
+    /// The zone whose pages are the card's memory (`crate::atalho`): never
+    /// decommitted, so nothing of it is kept warm. A request larger than
+    /// a buffer takes whole ones (`crate::atalho::garante`).
+    fn da_placa(base: usize, pages: u32) -> State {
+        let mut st = State::new(base, pages);
+        st.buddy.por_bloco = vec![PAGINAS_DO_BLOCO; (pages / PAGINAS_DO_BLOCO) as usize];
+        st.na_placa = true;
+        st
+    }
+
+    /// The allocator whose memory `address` is.
+    fn de(&mut self, address: usize) -> &mut State {
+        if self.zona.is_some() && crate::atalho::dentro(address, 1) {
+            return self.zona.as_mut().expect("asked above");
+        }
+        self
     }
 
     fn take_pending(&mut self) -> Option<PendingBatch> {
@@ -1013,10 +1316,16 @@ impl State {
     }
 
     fn written_range(at: usize, len: usize) -> bool {
+        if crate::atalho::descansando(at, len) {
+            return true;
+        }
         let Some(f) = IN_FLIGHT.get() else { return false };
+        // The clock costs more than most answers: diagnostics only.
+        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let written = f(at, len);
         add(IN_FLIGHT_ASKS, 1);
+        #[cfg(feature = "diagnostics")]
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
     }
@@ -1030,7 +1339,16 @@ impl State {
             return;
         }
         let committed = self.absorb_pending_tail(page, order, committed);
-        if self.written(page, order) {
+        // (Of the card's memory the block is its pages in use alone: the
+        // rest was given back when it was taken.)
+        if self.na_placa {
+            if Self::written_range(self.address(page), committed as usize * PAGE) {
+                self.resting.push((page, order, committed));
+                add(RESTED, 1);
+            } else {
+                self.buddy.give_run(page, committed);
+            }
+        } else if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else if u64::from(committed) * PAGE as u64 > self.warm_cap {
@@ -1053,6 +1371,20 @@ impl State {
     fn settle_for_take(&mut self) {
         self.settle_inherited(usize::MAX);
         let base = self.base;
+        if self.na_placa {
+            // In the order they were given back, which is the order the
+            // card is done with them: nothing past the first still in use
+            // is asked about.
+            let livres = self
+                .resting
+                .iter()
+                .take_while(|&&(page, _, n)| !Self::written_range(base + page as usize * PAGE, n as usize * PAGE))
+                .count();
+            for (page, _, committed) in self.resting.drain(..livres) {
+                self.buddy.give_run(page, committed);
+            }
+            return;
+        }
         settle_resting(
             &mut self.resting,
             |page, order| Self::written_at(base, page, order),
@@ -1063,7 +1395,7 @@ impl State {
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<u32, TakeError> {
         // A matching block can be reused immediately even on a cap step-down.
         self.settle_for_take();
-        let hit = self.warm.pop_for(order);
+        let hit = self.warm.pop_for(order, needed);
         self.warm.evict_over(self.warm_cap, &mut self.pending_decommits);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -1099,6 +1431,11 @@ impl State {
             self.buddy.give(page, order);
             return Err(TakeError::NoRoom);
         }
+        // Every page of the card's memory takes room there, used or not: what
+        // the block has past its bytes serves others.
+        if self.na_placa {
+            self.buddy.give_run(page + needed, (1 << order) - needed);
+        }
         Ok(page)
     }
 
@@ -1106,8 +1443,11 @@ impl State {
     fn commit(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
-        let started = std::time::Instant::now();
+        let started = diagnostico::Relogio::agora();
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        if self.na_placa {
+            return crate::atalho::garante(at, len);
+        }
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
@@ -1121,7 +1461,7 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        diagnostico::soma(&COMMITTED, len as u64);
         true
     }
 
@@ -1132,7 +1472,7 @@ impl State {
             return false;
         }
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
-        let started = std::time::Instant::now();
+        let started = diagnostico::Relogio::agora();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle_for_take`).
@@ -1148,7 +1488,7 @@ impl State {
             return false;
         }
         add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
+        diagnostico::tira(&COMMITTED, len as u64);
         true
     }
 
@@ -1161,7 +1501,8 @@ impl State {
         }
         let committed = bytes.div_ceil(PAGE as u64) as u32;
         let page = self.take_pages(order, committed, attempt)?;
-        self.blocks.insert(page, Block { order: order as u8, kind, committed });
+        let slack = (u64::from(committed) * PAGE as u64 - bytes) as u16;
+        self.blocks.insert(page, Block { order: order as u8, kind, committed, slack });
         self.counted += u64::from(committed) * PAGE as u64;
         Ok(self.address(page))
     }
@@ -1170,7 +1511,7 @@ impl State {
     /// `bytes`: its bytes counted, or None (said) if no such block is live.
     fn unblock(&mut self, address: usize, bytes: u64, kind: Kind, what: &str) -> Option<Block> {
         let page = self.page_of(address).filter(|&p| self.address(p) == address);
-        let Some((page, b)) = page.and_then(|p| Some((p, *self.blocks.get(&p)?))) else {
+        let Some((page, b)) = page.and_then(|p| Some((p, self.blocks.get(p)?))) else {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
             return None;
         };
@@ -1186,19 +1527,22 @@ impl State {
             ));
             return None;
         }
-        self.blocks.remove(&page);
+        self.blocks.remove(page);
+        let len = if self.na_placa { b.committed as usize * PAGE } else { PAGE << b.order };
+        if self.na_placa {
+            crate::atalho::soltou(address, len);
+        }
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(charged);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
-        crate::rt::released(address, PAGE << b.order);
+        crate::pieces::released(address, len);
+        crate::rt::released(address, len);
         Some(b)
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
-        let occupied = s.occupied();
-        let run = if occupied == u16::MAX { 0 } else { longest_free(occupied).1 } as usize;
+        let run = longest_free(s.occupied()) as usize;
         if run == 0 {
             return;
         }
@@ -1206,12 +1550,15 @@ impl State {
         if on {
             set.insert(page);
         } else {
-            set.remove(&page);
+            set.remove(page);
         }
     }
 
     fn set_small(&mut self, page: u32, s: Small) {
         if let Some(old) = self.small.insert(page, s) {
+            if old.gpu == s.gpu && longest_free(old.occupied()) == longest_free(s.occupied()) {
+                return;
+            }
             self.index(page, old, false);
         }
         self.index(page, s, true);
@@ -1246,7 +1593,7 @@ impl State {
     fn settle_slots(&mut self, gpu: bool) {
         let mut pages = std::mem::take(&mut self.resting_small);
         pages.retain(|&page| {
-            let mut s = self.small[&page];
+            let mut s = self.small.get(page).expect("a page with resting slots is a small page");
             if s.gpu == gpu {
                 let still = self.written_slots(page, s.resting);
                 if still != s.resting {
@@ -1261,7 +1608,7 @@ impl State {
 
     /// The lowest small page of the class with `n` free slots in a row.
     fn page_with_run(&self, n: u32, gpu: bool) -> Option<u32> {
-        (n as usize..=16).filter_map(|run| self.runs[usize::from(gpu)][run].first().copied()).min()
+        (n as usize..=16).filter_map(|run| self.runs[usize::from(gpu)][run].first()).min()
     }
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
@@ -1281,7 +1628,7 @@ impl State {
                 found = self.page_with_run(n, gpu);
             }
             if let Some(page) = found {
-                let mut s = self.small[&page];
+                let mut s = self.small.get(page).expect("a page indexed by its longest free run is a small page");
                 let slot = first_fit(s.occupied(), n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
@@ -1326,24 +1673,22 @@ impl State {
             ));
             return FreedSlots::default();
         }
-        if !self.small.contains_key(&page) {
-            match self.blocks.get(&page) {
-                Some(b) if b.order == 0 => {
-                    let gpu = b.kind == Kind::Gpu;
-                    self.blocks.remove(&page);
-                    // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX, resting: 0 });
-                    add(MADE_SMALL, 1);
-                }
-                _ => {
-                    breach(format_args!(
-                        "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
-                    ));
-                    return FreedSlots::default();
-                }
-            }
-        }
-        let mut s = self.small[&page];
+        let mut s = if let Some(s) = self.small.get(page) {
+            s
+        } else if let Some(b) = self.blocks.get(page).filter(|b| b.order == 0) {
+            self.blocks.remove(page);
+            // Its 64 KiB stay counted, as the small page's.
+            let s = Small { gpu: b.kind == Kind::Gpu, used: u16::MAX, resting: 0 };
+            self.set_small(page, s);
+            add(MADE_SMALL, 1);
+            s
+        } else {
+            breach(format_args!(
+                "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
+            ));
+            return FreedSlots::default();
+        };
+        let indexed = s;
         let mask = (((1u32 << n) - 1) as u16) << slot;
         if s.used & mask != mask {
             breach(format_args!(
@@ -1354,6 +1699,9 @@ impl State {
             return FreedSlots::default();
         }
         s.used &= !mask;
+        if self.na_placa {
+            crate::atalho::soltou(address, (n as usize) << 12);
+        }
         // A valid release can reuse these slots before the whole page goes
         // back. Refused allocations were never published to the title.
         if s.gpu && let Some(ranges) = ranges {
@@ -1373,14 +1721,14 @@ impl State {
                 add(RESTED_SLOTS, u64::from(written.count_ones()));
             }
             self.set_small(page, s);
-            return FreedSlots::single(s.gpu, longest_free(s.occupied()).1);
+            return FreedSlots::single(s.gpu, longest_free(s.occupied()));
         }
         // The entire page now goes through give's whole-block check.
         if s.resting != 0 {
             self.resting_small.retain(|&p| p != page);
         }
-        self.index(page, self.small[&page], false);
-        self.small.remove(&page);
+        self.index(page, indexed, false);
+        self.small.remove(page);
         self.give(page, 0, 1);
         t.release_used(PAGE as u64);
         self.counted = self.counted.saturating_sub(PAGE as u64);
@@ -1740,9 +2088,12 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
     let mut blocks = 0u64;
+    // Chunks with a block of their own: the CPU's, the GPU's.
+    let mut big = [0u64; 2];
     for i in 0..count {
         let s = size(i);
         if s >= BIG {
+            big[usize::from(i >= virtuals)] += 1;
             let Some(total) = s
                 .checked_add(0xFFFF)
                 .and_then(|rounded| blocks.checked_add(rounded & !0xFFFF))
@@ -1760,15 +2111,28 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
     }
     t.set_used(t.used() + blocks);
     let mut attempt = Attempt { allow_reclaim, ..Attempt::default() };
+    let mut na_zona = Attempt::default();
     let mut done = 0;
     let mut failure = None;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
-        let at = if s < BIG {
-            st.slots(t, slots_for(s), gpu, &mut attempt)
-        } else {
-            st.block(s, if gpu { Kind::Gpu } else { Kind::Cpu }, &mut attempt)
+        let pega = |st: &mut State, attempt: &mut Attempt| {
+            if s < BIG {
+                st.slots(t, slots_for(s), gpu, attempt)
+            } else {
+                st.block(s, if gpu { Kind::Gpu } else { Kind::Cpu }, attempt)
+            }
+        };
+        // What the card reads goes straight to its memory; with no room
+        // there, to the arena as before.
+        let direto = match &mut st.zona {
+            Some(z) if gpu && crate::atalho::serve(s) => pega(z, &mut na_zona).ok(),
+            _ => None,
+        };
+        let at = match direto {
+            Some(at) => Ok(at),
+            None => pega(st, &mut attempt),
         };
         let at = match at {
             Ok(at) => at,
@@ -1788,10 +2152,10 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back", None, false);
+                let _ = st.de(at).unslot(t, at, slots_for(s), "a refused map's hand-out back", None, false);
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, s, kind, "a refused map's hand-out back");
+                let _ = st.de(at).unblock(at, s, kind, "a refused map's hand-out back");
             }
         }
         // The reservation includes blocks after the failed chunk too.
@@ -1807,13 +2171,10 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
         add(REFUSED_MAPS, 1);
         return Handed::Refused(refusal_kind);
     }
-    for i in 0..count {
-        let s = size(i);
-        let gpu = i >= virtuals;
-        if s >= BIG {
-            add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
-        } else {
-            add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
+    let small = [virtuals as u64 - big[0], physicals as u64 - big[1]];
+    for (which, n) in [(BLOCKS_CPU, big[0]), (BLOCKS_GPU, big[1]), (SLOTS_CPU, small[0]), (SLOTS_GPU, small[1])] {
+        if n != 0 {
+            add(which, n);
         }
     }
     t.peak();
@@ -1876,12 +2237,12 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk", Some(&mut ranges), true));
+            freed_slots.merge(st.de(at).unslot(&t, at, slots_for(size), "a map's small chunk", Some(&mut ranges), true));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
         let kind = if gpu { Kind::Gpu } else { Kind::Cpu };
-        let Some(block) = st.unblock(at, size, kind, "a map's chunk") else {
+        let Some(block) = st.de(at).unblock(at, size, kind, "a map's chunk") else {
             continue;
         };
         let bytes = u64::from(block.committed) * PAGE as u64;
@@ -1908,7 +2269,18 @@ pub unsafe fn free_map(map: *mut u8) {
 fn unmap_block(at: usize, len: usize) {
     #[cfg(test)]
     tests::LAST_BLOCK_UNMAP.set(Some((at, len)));
+    // The title's release of the chunk told it already, before this and
+    // with no lock held.
+    if crate::streamed::already_told(at, len) {
+        return;
+    }
     crate::texevents::unmapped(at, len);
+}
+
+/// The bytes of the block a chunk of `size` bytes takes; `None` for one
+/// that takes slots of a small page.
+pub(crate) fn block_len(size: usize) -> Option<usize> {
+    if (size as u64) < BIG { None } else { size.checked_next_multiple_of(PAGE) }
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1930,7 +2302,7 @@ fn trim(
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
             return FreedSlots::default();
         };
-        let Some(b) = st.blocks.get(&page).copied() else {
+        let Some(b) = st.blocks.get(page) else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
             return FreedSlots::default();
         };
@@ -2017,7 +2389,7 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
-    FRAME[i].fetch_add(n, Relaxed);
+    diagnostico::soma(&FRAME[i], n);
 }
 // ---------------------------------------------------------------------------
 // The streaming pressure's figures and the elastic budget.
@@ -2167,16 +2539,92 @@ fn apply_elastic_step(l: &Locked<'_>, step: impl FnOnce(u64, u64) -> u64) -> Opt
     Some(next)
 }
 
+/// What the allocator holds and nothing uses ([`leftover_line`]), of the
+/// CPU's and of the GPU's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Leftover {
+    blocks: u64,
+    block_bytes: u64,
+    /// Of `block_bytes`, past the end of the chunk.
+    slack: u64,
+    small_pages: u64,
+    /// Bytes of small pages in slots free to hand out.
+    free_slots: u64,
+    /// Small pages with at most a quarter of their slots handed out, and
+    /// their free bytes.
+    sparse_pages: u64,
+    sparse_free: u64,
+}
+
+fn leftover(st: &State) -> [Leftover; 2] {
+    let mut of = [Leftover::default(); 2];
+    for b in st.blocks.each() {
+        let l = &mut of[usize::from(b.kind == Kind::Gpu)];
+        l.blocks += 1;
+        l.block_bytes += u64::from(b.committed) * PAGE as u64;
+        l.slack += u64::from(b.slack);
+    }
+    for s in st.small.each() {
+        let l = &mut of[usize::from(s.gpu)];
+        let free = u64::from(s.occupied().count_zeros()) * SLOT as u64;
+        l.small_pages += 1;
+        l.free_slots += free;
+        if s.used.count_ones() <= 4 {
+            l.sparse_pages += 1;
+            l.sparse_free += free;
+        }
+    }
+    of
+}
+
+/// `VODKA_CONTA_SOBRA=1`: once a minute, the memory rounding leaves unused.
+/// The walk of the records holds the allocator's lock for a fraction of a
+/// millisecond.
+fn leftover_line() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var("VODKA_CONTA_SOBRA").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let started = std::time::Instant::now();
+    let Some((of, kept)) = state().as_ref().map(|st| (leftover(st), st.warm.bytes)) else { return };
+    let us = started.elapsed().as_micros() as u64;
+    let kb = |b: u64| b >> 10;
+    for (who, l) in ["processador", "placa"].into_iter().zip(of) {
+        tracing::info!(
+            who,
+            blocos = l.blocks,
+            blocos_kb = kb(l.block_bytes),
+            sobra_do_arredondamento_kb = kb(l.slack),
+            paginas_pequenas = l.small_pages,
+            fatias_livres_kb = kb(l.free_slots),
+            quase_vazias = l.sparse_pages,
+            presos_nas_quase_vazias_kb = kb(l.sparse_free),
+            guardados_para_reuso_kb = kb(kept),
+            us,
+            "sobra do gerenciador de memoria"
+        );
+    }
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
+    leftover_line();
     let (base, size) = ARENA.arena();
     if size == 0 || !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
     let (counted, resting, resting_small, warm) = state().as_ref().map_or((0, 0, 0, 0), |s| {
-        (s.counted, s.resting.len() + s.inherited.len(), s.resting_small.len(), s.warm.bytes)
+        (s.counted + s.zona.as_ref().map_or(0, |z| z.counted), s.resting.len() + s.inherited.len(), s.resting_small.len(), s.warm.bytes)
     });
     let t = title();
     // SAFETY: the title's counters, eight bytes each in its image; read
@@ -2242,7 +2690,38 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
-    fn with_map_pool(mut budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
+    /// O bloco só conta como vazio quando tudo o que saiu dele voltou, em qualquer ordem e tamanho.
+    #[test]
+    fn as_paginas_livres_de_cada_bloco_da_zona_fecham() {
+        const CHEIO: u32 = PAGINAS_DO_BLOCO;
+        let mut st = State::da_placa(0x10_0000_0000, 128 * PAGINAS_DO_BLOCO);
+        let b = &mut st.buddy;
+        assert_eq!(b.por_bloco, [CHEIO; 128]);
+        let mut meus = Vec::new();
+        for i in 0..200 {
+            let order = [0, 3, 1, 6, 2, 7][i % 6];
+            let at = b.take(order).unwrap();
+            assert!(at % PAGINAS_DO_BLOCO + (1 << order) <= CHEIO << (order / 7));
+            // Como em `take_pages`: o que passa do pedido volta na hora.
+            let usa = (1 << order) - u32::from(order > 1);
+            b.give_run(at + usa, (1 << order) - usa);
+            meus.push((at, usa));
+        }
+        let fora = |b: &Buddy| b.por_bloco.iter().map(|n| CHEIO - n).sum::<u32>();
+        assert_eq!(fora(b), meus.iter().map(|m| m.1).sum::<u32>());
+        assert!(b.por_bloco[0] < CHEIO && b.por_bloco.iter().all(|n| *n <= CHEIO));
+        for k in (0..meus.len()).step_by(2).chain((1..meus.len()).step_by(2)) {
+            b.give_run(meus[k].0, meus[k].1);
+        }
+        assert_eq!(b.por_bloco, [CHEIO; 128]);
+        assert_eq!(b.take(0), Some(0));
+    }
+
+    fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
+        with_map_pool_of(true, budget, pages, test);
+    }
+
+    fn with_map_pool_of(direct: bool, mut budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{
             MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -2274,7 +2753,7 @@ mod tests {
         };
         // This isolated pool has no concurrent users and needs no title lock.
         let t = Locked(&title);
-        let mut st = State::new(arena.0 as usize, pages);
+        let mut st = State::with_tables(arena.0 as usize, pages, direct);
         test(&t, &mut st);
         assert!(t.used() <= t.budget());
         assert_eq!(t.used(), st.counted);
@@ -2287,6 +2766,299 @@ mod tests {
             map[4 + 3 * i] = size;
         }
         map
+    }
+
+    /// A made-up run of numbers, the same every time.
+    fn numbers() -> impl FnMut(u32) -> u32 {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        move |n| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        }
+    }
+
+    #[test]
+    fn o_fim_do_bloco_volta_e_junta_de_novo() {
+        for usado in 1..=16u32 {
+            let mut b = Buddy::new(64, std::iter::empty(), false);
+            let em = b.take(4).unwrap();
+            b.give_run(em + usado, 16 - usado);
+            let outro = (usado <= 8).then(|| b.take(3).unwrap());
+            assert!(outro.is_none_or(|o| o >= em + usado && o + 8 <= em + 16));
+            if let Some(o) = outro {
+                b.give_run(o, 8);
+            }
+            b.give_run(em, usado);
+            assert_eq!(b.take(6), Some(0), "{usado}");
+        }
+    }
+
+    #[test]
+    fn slot_runs_match_a_walk_of_the_slots() {
+        for used in 0..=u16::MAX {
+            let free = |slot: u32| used >> slot & 1 == 0;
+            let run_at = |from: u32| (from..16).take_while(|&s| free(s)).count() as u32;
+            assert_eq!(longest_free(used), (0..16).map(run_at).max().unwrap(), "{used:#x}");
+            for n in 1..=16 {
+                assert_eq!(first_fit(used, n), (0..=16 - n).find(|&s| run_at(s) >= n), "{used:#x} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_set_answers_as_a_tree() {
+        let mut rnd = numbers();
+        for (pages, shift) in [(1, 0), (64, 0), (65, 0), (4097, 0), (300_000, 0), (300_000, 3), (100, 7)] {
+            let mut bits = PageSet::new(pages, shift, true);
+            let mut tree = PageSet::new(pages, shift, false);
+            let places = pages.div_ceil(1 << shift);
+            for step in 0..20_000 {
+                // Mostly few places, so that words fill and empty.
+                let page = (if step % 3 == 0 { rnd(places) } else { rnd(places.min(70)) }) << shift;
+                if rnd(2) == 0 {
+                    bits.insert(page);
+                    tree.insert(page);
+                } else {
+                    assert_eq!(bits.remove(page), tree.remove(page));
+                }
+                assert_eq!(bits.first(), tree.first());
+            }
+            while let Some(page) = tree.first() {
+                assert_eq!(bits.first(), Some(page));
+                assert!(bits.remove(page) && tree.remove(page));
+            }
+            assert!(bits.is_empty());
+            assert!(!bits.remove(pages.next_multiple_of(1 << shift)), "a buddy past the arena");
+        }
+    }
+
+    #[test]
+    fn a_buddy_of_tables_hands_out_what_one_of_trees_does() {
+        let mut rnd = numbers();
+        let pages = 10_007;
+        let make = |direct| Buddy::new(pages, [3, 4, 700].into_iter(), direct);
+        let (mut bits, mut trees) = (make(true), make(false));
+        let mut live = Vec::new();
+        for _ in 0..50_000 {
+            if rnd(5) < 3 {
+                let order = rnd(8) as usize;
+                let at = bits.take(order);
+                assert_eq!(at, trees.take(order));
+                live.extend(at.map(|at| (at, order)));
+            } else if !live.is_empty() {
+                let (at, order) = live.swap_remove(rnd(live.len() as u32) as usize);
+                bits.give(at, order);
+                trees.give(at, order);
+            }
+        }
+        for (a, b) in bits.free.iter().zip(&trees.free) {
+            assert_eq!(a.first(), b.first());
+        }
+    }
+
+    /// The same maps taken and given back in the same order land in the same
+    /// places, whichever way the records are kept.
+    #[test]
+    fn maps_land_where_they_did_with_trees() {
+        let places = |direct| {
+            let mut seen = Vec::new();
+            with_map_pool_of(direct, 64 << 20, 1 << 11, |t, st| {
+                let mut rnd = numbers();
+                let mut live: Vec<Vec<u64>> = Vec::new();
+                for _ in 0..3_000 {
+                    if live.len() > 60 || (rnd(3) == 0 && !live.is_empty()) {
+                        let old = live.swap_remove(rnd(live.len() as u32) as usize);
+                        for (i, c) in old[2..].chunks_exact(3).enumerate() {
+                            if c[2] < BIG {
+                                st.unslot(t, c[1] as usize, slots_for(c[2]), "test", None, true);
+                            } else {
+                                let kind = if i as u64 >= old[0] & 0xFF { Kind::Gpu } else { Kind::Cpu };
+                                let b = st.unblock(c[1] as usize, c[2], kind, "test").unwrap();
+                                t.release_used(u64::from(b.committed) * PAGE as u64);
+                            }
+                        }
+                    }
+                    let sizes: Vec<u64> = (0..1 + rnd(4))
+                        .map(|_| {
+                            let most = [9_000, 70_000, 600_000][rnd(3) as usize];
+                            1 + u64::from(rnd(most))
+                        })
+                        .collect();
+                    let mut map = resource_map(rnd(sizes.len() as u32 + 1) as u8, &sizes);
+                    // SAFETY: a map made above, with every chunk's room.
+                    let done = unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) };
+                    seen.push(u64::from(done));
+                    if done {
+                        seen.extend(map[2..].chunks_exact(3).map(|c| c[1] - st.base as u64));
+                        live.push(map);
+                    }
+                    for p in std::mem::take(&mut st.pending_decommits) {
+                        assert!(State::decommit_at(st.base, p.page, p.committed));
+                        if let Some(order) = p.order {
+                            st.buddy.give(p.page, order);
+                        }
+                    }
+                }
+                seen.push(st.counted);
+                seen.extend([st.blocks.len() as u64, st.small.len() as u64]);
+            });
+            seen
+        };
+        assert_eq!(places(true), places(false));
+    }
+
+    #[test]
+    fn leftover_counts_rounding_and_free_slots() {
+        for direct in [true, false] {
+            with_map_pool_of(direct, u64::MAX, 16, |t, st| {
+                // CPU: a block of two pages with 100 bytes over, one slot.
+                // GPU: a block of exactly a page, five slots.
+                let mut map = resource_map(2, &[2 * PAGE as u64 - 100, 1, PAGE as u64, 5 * SLOT as u64]);
+                // SAFETY: a map made above, with every chunk's room.
+                assert!(unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+                let page = PAGE as u64;
+                let slot = SLOT as u64;
+                let cpu = Leftover {
+                    blocks: 1,
+                    block_bytes: 2 * page,
+                    slack: 100,
+                    small_pages: 1,
+                    free_slots: 15 * slot,
+                    sparse_pages: 1,
+                    sparse_free: 15 * slot,
+                };
+                let gpu = Leftover { blocks: 1, block_bytes: page, small_pages: 1, free_slots: 11 * slot, ..Leftover::default() };
+                assert_eq!(leftover(st), [cpu, gpu]);
+                st.unblock(map[3] as usize, map[4], Kind::Cpu, "test").unwrap();
+                t.release_used(2 * page);
+                assert_eq!(leftover(st)[0].slack, 0);
+            });
+        }
+    }
+
+    #[test]
+    fn records_survive_packing() {
+        for direct in [true, false] {
+            let mut blocks = Table::<Block>::new(4, direct);
+            for (order, kind, committed, slack) in
+                [(0, Kind::Cpu, 1, 0), (MAX_ORDER as u8, Kind::Gpu, 1 << MAX_ORDER, u16::MAX)]
+            {
+                blocks.insert(3, Block { order, kind, committed, slack });
+                let b = blocks.get(3).unwrap();
+                assert_eq!((b.order, b.kind, b.committed, b.slack), (order, kind, committed, slack));
+            }
+            assert_eq!(blocks.len(), 1);
+            assert!(blocks.get(2).is_none() && blocks.remove(2).is_none());
+            assert!(blocks.remove(3).is_some() && blocks.is_empty());
+            let mut small = Table::<Small>::new(4, direct);
+            for (gpu, used, resting) in [(false, 0, 0), (true, u16::MAX, 0), (false, 1, u16::MAX - 1)] {
+                small.insert(0, Small { gpu, used, resting });
+                let s = small.get(0).unwrap();
+                assert_eq!((s.gpu, s.used, s.resting), (gpu, used, resting));
+            }
+        }
+    }
+
+    #[test]
+    fn a_warm_take_prefers_a_block_of_its_own_size() {
+        let mut warm = WarmPool { look: 64, ..WarmPool::default() };
+        for (page, committed) in [(0, 7), (8, 5), (16, 7), (24, 6)] {
+            warm.push(page, 3, committed);
+        }
+        let mut pop = |needed| warm.pop_for(3, needed).map(|b| (b.page, b.committed));
+        // The newest of the size; without one, the newest of all.
+        assert_eq!(pop(7), Some((16, 7)));
+        assert_eq!(pop(8), Some((24, 6)));
+        assert_eq!(pop(7), Some((0, 7)));
+        assert_eq!(pop(5), Some((8, 5)));
+        assert_eq!(pop(5), None);
+        assert_eq!(warm.bytes, 0);
+        warm.look = 0;
+        warm.push(0, 3, 7);
+        warm.push(8, 3, 5);
+        assert_eq!(warm.pop_for(3, 7).map(|b| b.page), Some(8));
+    }
+
+    /// `--ignored --nocapture`: a made-up traffic of maps, not the title's.
+    #[test]
+    #[ignore]
+    fn bench_map_traffic() {
+        for direct in [false, true, true, false, false, true] {
+            with_map_pool_of(direct, 4 << 30, 1 << 16, |t, st| {
+                st.warm.look = 64;
+                st.warm_cap = 128 << 20;
+                let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+                let mut rnd = |n: u64| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed % n
+                };
+                let calls = || FRAME[COMMITS].load(Relaxed) + FRAME[DECOMMITS].load(Relaxed);
+                let mut live: Vec<Vec<u64>> = Vec::new();
+                let (mut taking, mut giving) = (Duration::ZERO, Duration::ZERO);
+                let (mut before, mut system) = (0, 0);
+                const MAPS: u32 = 24_000;
+                for i in 0..MAPS {
+                    if i == MAPS / 4 {
+                        (taking, giving) = (Duration::ZERO, Duration::ZERO);
+                        (before, system) = (calls(), FRAME[SYSTEM_NS].load(Relaxed));
+                    }
+                    if live.len() >= 400 {
+                        let old = live.swap_remove(rnd(400) as usize);
+                        let from = std::time::Instant::now();
+                        for c in old[2..].chunks_exact(3) {
+                            if c[2] < BIG {
+                                st.unslot(t, c[1] as usize, slots_for(c[2]), "bench", None, true);
+                            } else {
+                                let b = st.unblock(c[1] as usize, c[2], Kind::Cpu, "bench").unwrap();
+                                t.release_used(u64::from(b.committed) * PAGE as u64);
+                            }
+                        }
+                        st.warm.evict_over(st.warm_cap, &mut st.pending_decommits);
+                        for p in std::mem::take(&mut st.pending_decommits) {
+                            assert!(State::decommit_at(st.base, p.page, p.committed));
+                            if let Some(order) = p.order {
+                                st.buddy.give(p.page, order);
+                            }
+                        }
+                        giving += from.elapsed();
+                    }
+                    let sizes: Vec<u64> = (0..1 + rnd(4))
+                        .map(|_| {
+                            let most = 1 << (16 + rnd(5));
+                            if rnd(3) == 0 { 1 + rnd(BIG - 1) } else { BIG + rnd(most) }
+                        })
+                        .collect();
+                    let mut map = resource_map(sizes.len() as u8, &sizes);
+                    let from = std::time::Instant::now();
+                    // SAFETY: a map made above, with every chunk's room.
+                    assert!(unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+                    for p in std::mem::take(&mut st.pending_decommits) {
+                        assert!(State::decommit_at(st.base, p.page, p.committed));
+                    }
+                    // The title writes what it asked for: the faults count.
+                    for c in map[2..].chunks_exact(3) {
+                        for at in (0..c[2]).step_by(SLOT) {
+                            // SAFETY: inside the chunk just handed out.
+                            unsafe { ((c[1] + at) as *mut u8).write_volatile(1) };
+                        }
+                    }
+                    taking += from.elapsed();
+                    live.push(map);
+                }
+                let n = f64::from(MAPS - MAPS / 4);
+                println!(
+                    "tables {direct:5}: take+write {:.2} us, give {:.2} us a map; {:.3} system calls a map, {:.2} us in them",
+                    taking.as_secs_f64() * 1e6 / n,
+                    giving.as_secs_f64() * 1e6 / n,
+                    (calls() - before) as f64 / n,
+                    (FRAME[SYSTEM_NS].load(Relaxed) - system) as f64 / 1e3 / n,
+                );
+            });
+        }
     }
 
     #[test]
@@ -2515,7 +3287,7 @@ mod tests {
             // SAFETY: a live map with one chunk and an isolated pool.
             assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
             assert_eq!(t.used(), PAGE as u64);
-            assert_eq!(st.small[&st.page_of(live).unwrap()].used, 0x7fff);
+            assert_eq!(st.small.get(st.page_of(live).unwrap()).unwrap().used, 0x7fff);
         });
     }
 
@@ -2528,7 +3300,7 @@ mod tests {
             assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
             assert_eq!(t.used(), PAGE as u64);
             assert_eq!(st.small.len(), 1);
-            assert_eq!(st.small[&st.page_of(live).unwrap()].used, 1);
+            assert_eq!(st.small.get(st.page_of(live).unwrap()).unwrap().used, 1);
         });
     }
 
@@ -2842,7 +3614,7 @@ mod tests {
         assert_eq!(pool.bytes, 4 * PAGE as u64);
 
         // LIFO within order 0 pops page 5 before page 1.
-        assert_eq!(pool.pop_for(0).map(|b| (b.page, b.committed)), Some((5, 1)));
+        assert_eq!(pool.pop_for(0, 1).map(|b| (b.page, b.committed)), Some((5, 1)));
         assert_eq!(pool.bytes, 3 * PAGE as u64);
 
         // New push at order 2 gets seq 3; global oldest is order 0 (page 1), then order 1 (page 2).
@@ -2965,7 +3737,8 @@ mod tests {
         let mut whole = resource_map(1, &[4 * PAGE as u64]);
         // SAFETY: valid test map.
         assert!(unsafe { alloc_map(whole.as_mut_ptr().cast()) });
-        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits_before_drain + 4);
+        // (Neighbours: one call for the four.)
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits_before_drain + 1);
         assert_eq!(FRAME[REFUSED_ROOM].load(Relaxed), refused_room0);
         assert_eq!(REFUSED_FOR_SPACE.load(Relaxed), refused_total0);
         assert_eq!(state().as_ref().expect("open").warm.bytes, 0);
@@ -3177,7 +3950,7 @@ mod tests {
         unsafe { free_map(three.as_mut_ptr()) };
         assert_eq!(query_page_state(arena.base), MEM_COMMIT);
         assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
-        assert!(state().as_ref().unwrap().buddy.free.iter().all(BTreeSet::is_empty));
+        assert!(state().as_ref().unwrap().buddy.free.iter().all(PageSet::is_empty));
         assert!(unsafe { alloc_map(four.as_mut_ptr()) });
         assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
         unsafe { free_map(four.as_mut_ptr()) };
@@ -3536,6 +4309,33 @@ mod tests {
     }
 
     #[test]
+    fn a_block_told_by_the_release_is_not_told_again() {
+        use crate::streamed::{Release, Windows, already_told, release_done, released};
+        assert_eq!(block_len(BIG as usize - 1), None);
+        assert_eq!(block_len(BIG as usize), Some(PAGE));
+        assert_eq!(block_len(2 * PAGE + 1), Some(3 * PAGE));
+        assert_eq!(block_len(usize::MAX), None);
+        // Addresses no other test names.
+        let at = 0x7100_0000_0000usize;
+        let windows = Windows { cpu: at, size: 64 * PAGE, gpu: at };
+        // Told to the block's end, once.
+        released(windows, at, 2 * PAGE + 1, Release::Chunk);
+        assert!(!already_told(at + PAGE, 3 * PAGE), "another block");
+        assert!(!already_told(at, 2 * PAGE), "another length");
+        assert!(already_told(at, 3 * PAGE));
+        assert!(!already_told(at, 3 * PAGE));
+        // Nothing is left for a later release.
+        released(windows, at, PAGE, Release::Chunk);
+        release_done();
+        assert!(!already_told(at, PAGE));
+        // Slots, and chunks of a map, are told by the allocator as before.
+        released(windows, at, SLOT, Release::Chunk);
+        assert!(!already_told(at, PAGE));
+        released(windows, at, PAGE, Release::InMap);
+        assert!(!already_told(at, PAGE));
+    }
+
+    #[test]
     fn mixed_rollback_returns_even_unattempted_blocks_and_preserves_prior_slots() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let page = PAGE as u64;
@@ -3554,7 +4354,7 @@ mod tests {
             let st = guard.as_ref().unwrap();
             assert_eq!(st.counted, page);
             assert!(st.blocks.is_empty());
-            assert_eq!(st.small[&0].used, 1);
+            assert_eq!(st.small.get(0).unwrap().used, 1);
         }
         unsafe { free_map(pinned.as_mut_ptr()) };
         TEST_BUDGET.store(6 * page, Relaxed);
@@ -3672,7 +4472,7 @@ mod tests {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let arena = TestArena::open(1, PAGE as u64);
         let at = arena.base;
-        let held = || state().as_ref().unwrap().small[&0].resting;
+        let held = || state().as_ref().unwrap().small.get(0).unwrap().resting;
         let mut one = single_virtual_map(SLOT as u64);
         let mut two = single_virtual_map(2 * SLOT as u64);
         let mut rest = single_virtual_map(13 * SLOT as u64);
@@ -3729,7 +4529,7 @@ mod tests {
                 free_map(map.as_mut_ptr());
                 assert!(!alloc_map(map.as_mut_ptr()));
                 // The refused map must not disturb what rests.
-                assert_eq!(state().as_ref().unwrap().small[&0].resting, 2 << (i % 15));
+                assert_eq!(state().as_ref().unwrap().small.get(0).unwrap().resting, 2 << (i % 15));
                 end_read(read);
             }
             assert!(alloc_map(map.as_mut_ptr()));
@@ -3808,7 +4608,7 @@ mod tests {
         unsafe { free_map(map.as_mut_ptr()) };
         assert_eq!(epochs(), [budget, cpu12 + 1, cpu13, gpu]);
         assert_eq!(TEST_USED.load(Relaxed), PAGE as u64);
-        assert_eq!(state().as_ref().unwrap().small[&0].used, 15);
+        assert_eq!(state().as_ref().unwrap().small.get(0).unwrap().used, 15);
         map[2] = 0;
         map[32..].copy_from_slice(&((4 * SLOT) as u64).to_le_bytes());
         unsafe { free_map(map.as_mut_ptr()) };

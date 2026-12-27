@@ -31,14 +31,39 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// cap frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
+/// The margin in use, in µs: [`SPIN_MARGIN`], or what the coarse sleep's
+/// own overshoot asks for (`VODKA_AUD_GIRO=0`: the fixed one).
+static MARGIN_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(SPIN_MARGIN.as_micros() as u32);
+
+/// The margin after a sleep that returned `over` µs late: up at once past
+/// what was seen, down slowly, never past [`SPIN_MARGIN`].
+fn next_margin(margin: u32, over: u32) -> u32 {
+    let most = SPIN_MARGIN.as_micros() as u32;
+    over.saturating_add(200).max(margin - (margin / 64).max(1)).clamp(250, most)
+}
+
+fn coarse_sleep(wait: Duration) {
+    static ADAPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let adapt = *ADAPT.get_or_init(|| {
+        std::env::var("VODKA_AUD_GIRO").map_or(true, |v| v.trim() != "0")
+    });
+    let began = Instant::now();
+    std::thread::sleep(wait);
+    if adapt {
+        let over = began.elapsed().saturating_sub(wait).as_micros().min(u128::from(u32::MAX)) as u32;
+        MARGIN_US.store(next_margin(MARGIN_US.load(Ordering::Relaxed), over), Ordering::Relaxed);
+    }
+}
+
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
-/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
+/// the margin ([`MARGIN_US`]) before the deadline and spins the remaining tail.
 fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     if wait.is_zero() {
         return (Duration::ZERO, Duration::ZERO);
     }
-    if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    let margin = Duration::from_micros(u64::from(MARGIN_US.load(Ordering::Relaxed)));
+    if wait > margin {
+        (wait - margin, margin)
     } else {
         (Duration::ZERO, wait)
     }
@@ -317,7 +342,7 @@ pub(crate) extern "system" fn wait(
     let (blocked, _late) = if planned.is_zero() {
         (Duration::ZERO, Duration::ZERO)
     } else if let Some(deadline) = start.checked_add(target) {
-        wait_until(deadline, Instant::now, std::thread::sleep)
+        wait_until(deadline, Instant::now, coarse_sleep)
     } else {
         hr = TIMEOUT;
         (Duration::ZERO, Duration::ZERO)
@@ -574,6 +599,14 @@ mod tests {
                 assert_eq!((p.hr, p.target, p.tick), (S_OK, interval * (i + 1), 13 + u64::from(i)));
             }
         }
+    }
+
+    #[test]
+    fn the_spin_margin_follows_the_sleeps_overshoot() {
+        assert_eq!(next_margin(1500, 0), 1477);
+        assert_eq!(next_margin(300, 700), 900);
+        assert_eq!(next_margin(300, 9000), 1500);
+        assert_eq!((0..1000).fold(1500, |m, _| next_margin(m, 10)), 250);
     }
 
     #[test]

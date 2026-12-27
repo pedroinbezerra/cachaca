@@ -580,11 +580,11 @@ impl Memory {
             };
             let at = match reused {
                 Some(at) => {
-                    POOL_HITS.fetch_add(1, Relaxed);
+                    diagnostico::soma(&POOL_HITS, 1);
                     at as *mut u8
                 }
                 None => {
-                    POOL_MISSES.fetch_add(1, Relaxed);
+                    diagnostico::soma(&POOL_MISSES, 1);
                     let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
                     // SAFETY: a layout of non-zero size.
                     let at = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -595,7 +595,7 @@ impl Memory {
                 }
             };
             let n = POOL_HITS.load(Relaxed) + POOL_MISSES.load(Relaxed);
-            if n.is_power_of_two() && n >= 1024 {
+            if diagnostico::ligado() && n.is_power_of_two() && n >= 1024 {
                 tracing::debug!(
                     hits = POOL_HITS.load(Relaxed),
                     misses = POOL_MISSES.load(Relaxed),
@@ -1338,6 +1338,17 @@ fn destination_in(buffers: &BTreeMap<usize, Buffer>, at: usize, len: usize) -> O
         return Some(Destination::Title);
     }
     (end <= limit).then(|| Destination::Buffer(Hold { memory: b.memory.clone(), from: at - base, len }))
+}
+
+#[test]
+fn an_owned_snapshot_is_moved_and_a_borrowed_one_copied() {
+    let owned = vec![7u8; 64];
+    let at = owned.as_ptr();
+    let moved = Snapshot::take(owned.into()).ok().expect("staging budget");
+    assert_eq!(moved.0.as_ptr(), at);
+    let from = [5u8; 64];
+    let copied = Snapshot::take((&from[..]).into()).ok().expect("staging budget");
+    assert!(copied.0 == from && copied.0.as_ptr() != from.as_ptr());
 }
 
 #[test]
@@ -2780,7 +2791,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
             let after = self.ever_kept - s.kept_at;
-            KEPT_FOUND[usize::from(after > KEPT_NEAR) + usize::from(after > KEPT_FARTHER)].fetch_add(1, Relaxed);
+            diagnostico::soma(&KEPT_FOUND[usize::from(after > KEPT_NEAR) + usize::from(after > KEPT_FARTHER)], 1);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -2826,7 +2837,7 @@ impl Store {
         self.kept_bytes += bytes;
         self.ever_kept += bytes;
         s.kept_at = self.ever_kept;
-        KEPT_FOUND[3].fetch_add(1, Relaxed);
+        diagnostico::soma(&KEPT_FOUND[3], 1);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -3399,11 +3410,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         made_ahead(h);
     }
     let texture = l.texture;
-    let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
-        &[]
+    // Owned where it came from the card's zone: moved into the snapshot.
+    let bytes: std::borrow::Cow<[u8]> = if l.memory == 0 || l.size == 0 {
+        (&[][..]).into()
+    } else if crate::atalho::dentro(l.memory as usize, l.size as usize) {
+        crate::atalho::le(l.memory as usize, l.size as usize).into()
     } else {
         // SAFETY: the title's storage read filled this range before placement.
-        unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
+        unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }.into()
     };
     let prefix_len = l.row_prefix_len.min(bytes.len());
     let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
@@ -3417,7 +3431,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         record.shown = Some((0, shape.clone(), hosted.clone()));
         static INLINE: OnceLock<bool> = OnceLock::new();
         let inline = *INLINE.get_or_init(|| inline_loaded_detile(std::env::var("LARP_LOADED_DETILE").ok().as_deref()));
-        if !inline && let Some(snapshot) = Snapshot::reserve(bytes) {
+        let snapshot = if inline { Err(bytes) } else { Snapshot::take(bytes) };
+        if let Ok(snapshot) = snapshot {
             let landing = Arc::new(Landing::default());
             loading.landing = Some(landing.clone());
             job = Some(LoadedDetile {
@@ -3431,7 +3446,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             });
         } else {
             add(FALLBACK, 1);
-            (upload, loading.readback) = loaded_detile(texture, shape, hosted, bytes);
+            let bytes = snapshot.err().expect("no snapshot: the bytes came back");
+            (upload, loading.readback) = loaded_detile(texture, shape, hosted, &bytes);
         }
     } else {
         premise(PLACE, || {
@@ -3529,18 +3545,25 @@ fn staged_cap() -> usize {
 struct Snapshot(Vec<u8>);
 
 impl Snapshot {
-    fn reserve(bytes: &[u8]) -> Option<Self> {
-        let cap = staged_cap();
-        STAGED
-            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
-            .ok()?;
-        let mut snapshot = Vec::new();
-        if snapshot.try_reserve_exact(bytes.len()).is_err() {
-            STAGED.fetch_sub(bytes.len(), Relaxed);
-            return None;
+    /// Owned bytes are moved in, borrowed ones copied; with no budget (or no
+    /// memory) they come back.
+    fn take(bytes: std::borrow::Cow<'_, [u8]>) -> Result<Self, std::borrow::Cow<'_, [u8]>> {
+        let (len, cap) = (bytes.len(), staged_cap());
+        if STAGED.fetch_update(Relaxed, Relaxed, |used| used.checked_add(len).filter(|&next| next <= cap)).is_err() {
+            return Err(bytes);
         }
-        snapshot.extend_from_slice(bytes);
-        Some(Self(snapshot))
+        match bytes {
+            std::borrow::Cow::Owned(v) => Ok(Self(v)),
+            std::borrow::Cow::Borrowed(b) => {
+                let mut snapshot = Vec::new();
+                if snapshot.try_reserve_exact(len).is_err() {
+                    STAGED.fetch_sub(len, Relaxed);
+                    return Err(std::borrow::Cow::Borrowed(b));
+                }
+                snapshot.extend_from_slice(b);
+                Ok(Self(snapshot))
+            }
+        }
     }
 }
 
@@ -3644,7 +3667,7 @@ pub(crate) fn land_needed() {
         if Instant::now() < deadline && let Some(detile) = job.claim() {
             run_loaded_detile(job.handle, detile);
         } else if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
-            LAND_TIMEOUTS.fetch_add(1, Relaxed);
+            diagnostico::soma(&LAND_TIMEOUTS, 1);
         }
     }
 }
@@ -3867,7 +3890,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             });
             add(OBJECTS_MADE, 1);
             if hosted.unlanded() {
-                UNLANDED_VIEWS.fetch_add(1, Relaxed);
+                diagnostico::soma(&UNLANDED_VIEWS, 1);
                 needed(&hosted);
             }
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
@@ -4112,13 +4135,13 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
             Got::Image(image) => return Ok(image),
             Got::Card(hosted, plan) => break (hosted, plan),
             Got::Wait(landing) => {
-                let began = std::time::Instant::now();
+                let began = diagnostico::Relogio::agora();
                 landing.wait();
                 add(LANDING_US, began.elapsed().as_micros() as u64);
             }
         }
     };
-    let began = std::time::Instant::now();
+    let began = diagnostico::Relogio::agora();
     let host = crate::host::host();
     let texture = hosted.made();
     let read = host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
@@ -4361,7 +4384,7 @@ static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 /// bytes by `DiscardVirtualMemory`, `reset` by `MEM_RESET`, `refused` by
 /// neither (said once).
 pub(crate) fn given_up(discarded: u64, reset: u64, refused: u64) {
-    GIVEN_UP.fetch_add(discarded + reset, Relaxed);
+    diagnostico::soma(&GIVEN_UP, discarded + reset);
     add(DISCARDED_BYTES, discarded);
     add(RESET_BYTES, reset);
     if refused > 0 {
@@ -4467,7 +4490,6 @@ const READS: usize = 5;
 const READ_BYTES: usize = 6;
 const DETILED_BYTES: usize = 7;
 const CARD_COPIES: usize = 8;
-#[cfg(feature = "diagnostics")]
 const CARD_BYTES: usize = 9;
 const VIEWS: usize = 10;
 const VIEWS_DEVICE: usize = 11;
@@ -4520,10 +4542,7 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 fn add(i: usize, n: u64) {
-    #[cfg(feature = "diagnostics")]
-    FRAME[i].fetch_add(n, Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (i, n, &FRAME);
+    diagnostico::soma(&FRAME[i], n);
 }
 
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).
@@ -4540,7 +4559,6 @@ pub(crate) fn line(frames: f64) {
     let views_before_copy = VIEWS_BEFORE_COPY.swap(0, Relaxed);
     let unlanded_views = UNLANDED_VIEWS.swap(0, Relaxed);
     let land_timeouts = LAND_TIMEOUTS.swap(0, Relaxed);
-    #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
@@ -4548,7 +4566,7 @@ pub(crate) fn line(frames: f64) {
             let (live, buffers) = with_mips_read(|m| {
                 m.map_or((0, 0), |m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()))
             });
-            tracing::debug!(
+            tracing::info!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
                  memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
@@ -4573,7 +4591,7 @@ pub(crate) fn line(frames: f64) {
                 c[OBJECTS_ASKED],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
-            tracing::debug!(
+            tracing::info!(
                 "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled {:.2} MB ({:.2} queued, {:.2} inline, {:.3} ms waiting); {:.2} MB staged; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
                 c[LOADED_HANDED],
                 c[LOADED_RELEASED],

@@ -178,6 +178,11 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     static FILES: std::sync::Mutex<Vec<(u64, u64, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
     const OPEN: usize = 3;
     let what = what();
+    // `LARP_DUMP_OPS=<hash>,…`: só as linhas que citam estes programas.
+    static CITA: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if CITA.get_or_init(|| std::env::var("LARP_DUMP_OPS").ok()).as_ref().is_some_and(|c| !c.split(',').any(|h| what.contains(h))) {
+        return;
+    }
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
     let at = match files.iter().position(|f| f.0 == frame) {
         Some(at) => at,
@@ -602,6 +607,17 @@ pub(crate) fn note_target(resource: crate::object::This) {
     if !targets.iter().any(|&(r, _)| r == resource as usize)
         && let Some(copy) = crate::resource::host_copy(resource)
     {
+        // `LARP_DUMP_FORMATS=61,28`: só alvos 2D grandes desses formatos.
+        static SO: std::sync::OnceLock<Option<Vec<i32>>> = std::sync::OnceLock::new();
+        if let Some(so) = SO.get_or_init(|| {
+            Some(std::env::var("LARP_DUMP_FORMATS").ok()?.split(',').filter_map(|f| f.trim().parse().ok()).collect())
+        }) {
+            // SAFETY: a live resource.
+            let d = unsafe { copy.texture.GetDesc() };
+            if !so.contains(&d.Format.0) || d.Width < 1280 || d.Height < 720 || d.DepthOrArraySize != 1 {
+                return;
+            }
+        }
         targets.push((resource as usize, copy));
     }
 }

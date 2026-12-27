@@ -362,11 +362,6 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Live PS5-style trigger effect intensity (`0xFF` = not overridden live; falls
-/// back to `LARP_DS_TRIGGER_STRENGTH` env var, defaulting to `Strong`).
-static LIVE_TRIGGER_INTENSITY: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0xFF);
-
 fn configured_trigger_intensity() -> super::ps5_trigger::Intensity {
     static INTENSITY: std::sync::LazyLock<super::ps5_trigger::Intensity> =
         std::sync::LazyLock::new(|| {
@@ -380,19 +375,7 @@ fn configured_trigger_intensity() -> super::ps5_trigger::Intensity {
 }
 
 pub(super) fn trigger_intensity() -> super::ps5_trigger::Intensity {
-    let raw = LIVE_TRIGGER_INTENSITY.load(std::sync::atomic::Ordering::Acquire);
-    if raw == 0xFF {
-        configured_trigger_intensity()
-    } else {
-        super::ps5_trigger::Intensity::from_raw(raw)
-    }
-}
-
-/// Updates the DualSense trigger effect intensity live from the F10 menu.
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn set_live_trigger_intensity(spec: &str) {
-    let intensity = super::ps5_trigger::Intensity::parse(Some(spec));
-    LIVE_TRIGGER_INTENSITY.store(intensity as u8, std::sync::atomic::Ordering::Release);
+    configured_trigger_intensity()
 }
 
 /// The effects to send: the title's own effects (from the hook) when it
@@ -527,54 +510,14 @@ const IMAGE_MAX: usize = 0xb06c200;
 /// own colour, or `LARP_DS_LIGHTBAR`'s.
 static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
 
-/// Optional live override set from the F10 settings menu:
-/// - `None`: no menu override yet (follow `LARP_DS_LIGHTBAR` env, else title)
-/// - `Some(None)`: menu explicitly picked `dynamic` (follow title)
-/// - `Some(Some(rgb))`: menu picked a fixed color (or `off`)
-static LIVE_LIGHTBAR: std::sync::Mutex<Option<Option<[u8; 3]>>> = std::sync::Mutex::new(None);
-
-/// Updates the DualSense light bar live from the F10 settings menu (`None` or
-/// `"dynamic"` returns control to the title's live PS5 light bar effects).
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(super) fn set_live_lightbar(spec: Option<&str>) {
-    let parsed = spec.and_then(|s| {
-        let s = s.trim();
-        if s.is_empty() || s.eq_ignore_ascii_case("dynamic") {
-            None
-        } else {
-            parse_lightbar_color(s)
-        }
-    });
-    if parsed.is_none() {
-        let mut title = TITLE_LIGHTBAR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if title.is_none() {
-            *title = Some(LIGHTBAR_DEFAULT);
-        }
-    }
-    *LIVE_LIGHTBAR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
-}
-
-/// The light bar to show: live F10 override when chosen, else `LARP_DS_LIGHTBAR`,
-/// else the title's live PS5 light bar colour.
+/// The light bar to show: `LARP_DS_LIGHTBAR`, else the title's live PS5 light
+/// bar colour.
 pub(super) fn lightbar() -> Option<[u8; 3]> {
-    let live = *LIVE_LIGHTBAR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match live {
-        Some(Some(rgb)) => Some(rgb),
-        Some(None) => *TITLE_LIGHTBAR
+    configured_lightbar().or_else(|| {
+        *TITLE_LIGHTBAR
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        None => configured_lightbar().or_else(|| {
-            *TITLE_LIGHTBAR
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        }),
-    }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })
 }
 
 /// The colour the PS5 build puts back with a type 2 effect on the light bar.
@@ -824,32 +767,6 @@ fn report_offsets(pad: Sony, report_id: u8, bluetooth: bool) -> Option<(usize, u
         (Sony::DualShock4, 0x11, _) => Some((3, 10, 7)),
         _ => None,
     }
-}
-
-/// Raw `(create_or_share_held, touchpad_click_held)` bits for a Sony HID report.
-#[cfg(any(windows, test))]
-fn raw_clicks(pad: Sony, report: &[u8], bluetooth: bool) -> (bool, bool) {
-    let Some(&report_id) = report.first() else {
-        return (false, false);
-    };
-    let Some((_, _, buttons)) = report_offsets(pad, report_id, bluetooth) else {
-        return (false, false);
-    };
-    if report.len() < buttons + 3 {
-        return (false, false);
-    }
-    let bytes = &report[buttons..buttons + 3];
-    (bytes[1] & 0x10 != 0, bytes[2] & 0x02 != 0)
-}
-
-/// Applies a split-click right-half override (`VIEW` -> `MENU`) while keeping
-/// `VIEW` set if Create/Share is held simultaneously.
-#[cfg(any(windows, test))]
-fn apply_split_click(state: &mut PadState, create_held: bool) {
-    if !create_held {
-        state.buttons &= !VIEW;
-    }
-    state.buttons |= MENU;
 }
 
 /// A stick byte (0 to 255, the hardware's centre 128) as -1 to 1 with the
@@ -1123,20 +1040,6 @@ pub(super) fn mode() -> Mode {
     *MODE
 }
 
-/// Whether PlayStation capacitive touchpad world-map navigation should keep
-/// the `mapmouse` map camera hooks installed even under `LARP_CONTROLS=pad`.
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
-pub(crate) fn touchpad_map_enabled() -> bool {
-    #[cfg(windows)]
-    {
-        mode() != Mode::Off && super::touchpad::mode().map_enabled()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
 /// connected, read from the HID device paths alone, without opening one:
 /// the runner draws PlayStation prompts at the start when it is (unless
@@ -1198,12 +1101,13 @@ fn slots(
 
 #[cfg(windows)]
 mod host {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+        CM_NOTIFY_ACTION, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+        CM_Register_Notification, CR_SUCCESS, HCMNOTIFICATION, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
         SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
         SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     };
@@ -1227,14 +1131,67 @@ mod host {
 
     use super::super::Motors;
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
+        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, 
+        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse,
         release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
         sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
+    /// The most the list is left alone when the system tells of changes.
+    const SCAN_IDLE: Duration = Duration::from_secs(30);
+
+    /// How long after a device came or went the list is still made as often.
+    const SETTLES: Duration = Duration::from_secs(10);
+
+    /// What Linux lists of HID devices under Wine, and the pads open here:
+    /// one cheap folder instead of asking every device through Wine. `None`
+    /// where there is no such folder (Windows).
+    fn host_devices() -> Option<(Vec<std::ffi::OsString>, Vec<u64>)> {
+        let mut names: Vec<_> =
+            std::fs::read_dir(r"Z:\sys\class\hidraw").ok()?.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>().ok()?;
+        names.sort_unstable();
+        Some((names, lock().iter().map(|pad| pad.id).collect()))
+    }
+
+    /// Something changed since the last list was made.
+    static CHANGED: Mutex<bool> = Mutex::new(false);
+    static CHANGE: Condvar = Condvar::new();
+    /// A device notification has arrived at least once.
+    static NOTIFIES: AtomicBool = AtomicBool::new(false);
+
+    fn changed() {
+        *CHANGED.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        CHANGE.notify_all();
+    }
+
+    unsafe extern "system" fn on_hid(
+        _: HCMNOTIFICATION,
+        _: *const std::ffi::c_void,
+        _: CM_NOTIFY_ACTION,
+        _: *const CM_NOTIFY_EVENT_DATA,
+        _: u32,
+    ) -> u32 {
+        NOTIFIES.store(true, Ordering::Release);
+        changed();
+        0
+    }
+
+    /// Asks to be told of HID devices arriving and leaving, for the life of
+    /// the process; whether the system took the request.
+    fn watch_hid() -> bool {
+        // SAFETY: a zeroed filter with its size, type and class set; the
+        // callback lives as long as the process and takes no context.
+        unsafe {
+            let mut filter: CM_NOTIFY_FILTER = std::mem::zeroed();
+            filter.cbSize = size_of::<CM_NOTIFY_FILTER>() as u32;
+            filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+            HidD_GetHidGuid(&mut filter.u.DeviceInterface.ClassGuid);
+            let mut handle = std::mem::zeroed();
+            CM_Register_Notification(&filter, std::ptr::null(), Some(on_hid), &mut handle) == CR_SUCCESS
+        }
+    }
 
     /// A pad in full-report mode sends reports all the time (hundreds a
     /// second); this long without one and we ask it whether it is still
@@ -1257,9 +1214,6 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
-        /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
-        /// on poll until its expiration so it never sticks if HID reports pause.
-        touch_pulse: Option<(u32, Instant)>,
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: Motors,
@@ -1282,21 +1236,9 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
-    fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>) {
-        out.clear();
-        out.extend(pads.iter().filter_map(|pad| {
-            let mut state = pad.state?;
-            if let Some((buttons, expires)) = pad.touch_pulse
-                && now < expires
-            {
-                state.buttons |= buttons;
-            }
-            Some((pad.id, state))
-        }));
-    }
-
     fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
-        fill_states_at(pads, Instant::now(), out);
+        out.clear();
+        out.extend(pads.iter().filter_map(|pad| Some((pad.id, pad.state?))));
     }
 
     /// Fills `out` with the open pads' latest states and connection ids, oldest
@@ -1305,9 +1247,34 @@ mod host {
     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
+                let notified = std::env::var("VODKA_AUD_11_3").as_deref() != Ok("0") && watch_hid();
+                let by_names = std::env::var("VODKA_AUD_11_3").as_deref() != Ok("0");
+                let mut plugged = Instant::now();
                 while !RELEASING.load(Ordering::Acquire) {
-                    scan();
-                    std::thread::sleep(SCAN);
+                    let retry = scan();
+                    let (seen, made) = (host_devices(), Instant::now());
+                    loop {
+                        std::thread::sleep(SCAN);
+                        if RELEASING.load(Ordering::Acquire) || !by_names || retry || seen.is_none() {
+                            break;
+                        }
+                        if host_devices() != seen {
+                            plugged = Instant::now();
+                            break;
+                        }
+                        // (Wine lists a device a little after Linux does.)
+                        if plugged.elapsed() < SETTLES || made.elapsed() >= SCAN_IDLE {
+                            break;
+                        }
+                    }
+                    // Once the system has shown it tells of devices coming
+                    // and going, and nothing listed is left to open, the
+                    // next list waits for such word. Until then, and for a
+                    // pad that did not answer, as often as before.
+                    if notified && !retry && NOTIFIES.load(Ordering::Acquire) {
+                        let changed = CHANGED.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = CHANGE.wait_timeout_while(changed, SCAN_IDLE, |changed| !*changed);
+                    }
                 }
             });
         });
@@ -1378,6 +1345,8 @@ mod host {
             let any = !pads.is_empty();
             CONNECTED_NOW.store(any, Ordering::Release);
             RELEASED.notify_all();
+            // Its path may stay listed (Bluetooth): look again soon.
+            changed();
             any
         };
         if !any_open {
@@ -1396,7 +1365,6 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
-            touch_pulse: None,
             rumble: super::super::Feedback::current().motors(0x8000, 0x4000),
             releasing,
         });
@@ -1411,61 +1379,25 @@ mod host {
             buttons: 0x4,
             ..Default::default()
         };
-        let pad = |id, state, touch_pulse| Pad {
+        let pad = |id, state| Pad {
             id,
             handle: 0,
             path: Vec::new(),
             mac: None,
             state,
-            touch_pulse,
             rumble: Motors::default(),
             releasing: false,
         };
-        let t0 = Instant::now();
-        let pads = [
-            pad(1, Some(state), Some((super::UP, t0 + Duration::from_millis(80)))),
-            pad(2, None, Some((super::DOWN, t0 + Duration::from_millis(80)))),
-        ];
+        let pads = [pad(1, Some(state)), pad(2, None)];
         let mut out = Vec::with_capacity(2);
         out.push((99, PadState::default()));
         let pointer = out.as_ptr();
         let capacity = out.capacity();
 
-        fill_states_at(&pads, t0 + Duration::from_millis(20), &mut out);
-        assert_eq!(
-            out,
-            [(
-                1,
-                PadState {
-                    buttons: 0x4 | super::UP,
-                    ..Default::default()
-                }
-            )]
-        );
+        fill_states(&pads, &mut out);
+        assert_eq!(out, [(1, state)]);
         assert_eq!(out.capacity(), capacity);
         assert_eq!(out.as_ptr(), pointer);
-
-        // Once expired, the swipe pulse stops merging automatically even without new HID reports.
-        fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out);
-        assert_eq!(out, [(1, state)]);
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn split_click_override_keeps_create_view_bit_when_both_held() {
-        let mut only_touchpad = PadState {
-            buttons: super::VIEW,
-            ..Default::default()
-        };
-        apply_split_click(&mut only_touchpad, false);
-        assert_eq!(only_touchpad.buttons, super::MENU);
-
-        let mut with_create = PadState {
-            buttons: super::VIEW,
-            ..Default::default()
-        };
-        apply_split_click(&mut with_create, true);
-        assert_eq!(with_create.buttons, super::VIEW | super::MENU);
     }
 
     /// Windows sizes each report buffer for its top-level HID collection.
@@ -1581,11 +1513,15 @@ mod host {
         false
     }
 
-    /// Opens the pads not open yet, each with a reader thread.
-    fn scan() {
+    /// Opens the pads not open yet, each with a reader thread. True if a
+    /// listed pad could not be opened and is worth another try soon.
+    fn scan() -> bool {
         if RELEASING.load(Ordering::Acquire) {
-            return;
+            return false;
         }
+        let mut retry = false;
+        // Before the list: what changes from here on asks for another one.
+        *CHANGED.lock().unwrap_or_else(PoisonError::into_inner) = false;
         let paths = hid_paths();
         {
             let pads = lock();
@@ -1600,12 +1536,11 @@ mod host {
         }
         for path in paths {
             if RELEASING.load(Ordering::Acquire) {
-                return;
+                return false;
             }
             // Cheap filter before opening anything: Sony's vendor id is in
             // the path, as `vid_054c` (USB) or `vid&0002054c` (Bluetooth).
-            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
-            if !lower.contains("054c") {
+            if !names_sony(&path) {
                 continue;
             }
             if lock().iter().any(|pad| pad.path == path)
@@ -1618,8 +1553,10 @@ mod host {
                 continue;
             }
             let Some((handle, mut reports, pad, dongle)) = open(&path) else {
+                retry = true;
                 continue;
             };
+            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
             // The Bluetooth HID service in the path; reports longer than USB's
             // 64 bytes are Bluetooth's too.
             let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
@@ -1636,6 +1573,7 @@ mod host {
                 tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
+                retry = true;
                 continue;
             }
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
@@ -1655,7 +1593,6 @@ mod host {
                             path: path.clone(),
                             mac,
                             state: None,
-                            touch_pulse: None,
                             rumble: Motors::default(),
                             releasing: false,
                         });
@@ -1694,6 +1631,7 @@ mod host {
                 // SAFETY: just opened, and no reader has it.
                 unsafe { CloseHandle(handle) };
                 tracing::warn!(%error, "could not start a PlayStation pad reader");
+                retry = true;
             }
         }
         // If a paired-but-asleep Bluetooth pad was listed at startup without
@@ -1703,6 +1641,13 @@ mod host {
         if CONNECTED_NOW.swap(any_open, Ordering::AcqRel) != any_open {
             sync_active_hooks();
         }
+        retry
+    }
+
+    /// Whether `054c` is in a device path, in either case, without making a
+    /// lower-case copy of the path.
+    fn names_sony(path: &[u16]) -> bool {
+        path.windows(4).any(|w| w[0] == b'0'.into() && w[1] == b'5'.into() && w[2] == b'4'.into() && w[3] | 0x20 == b'c'.into())
     }
 
     /// What a reader needs to know about its pad.
@@ -1724,19 +1669,13 @@ mod host {
             dongle,
             bluetooth,
         } = link;
-        // Sets the state (and optional touchpad pulse update), returning the
-        // motor speeds the title wants.
-        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
+        // Sets the state, returning the motor speeds the title wants.
+        let set = |state: Option<PadState>| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
-                if let Some(pulse) = pulse {
-                    pad.touch_pulse = pulse;
-                }
                 pad.rumble
             })
         };
-        let touchpad_mode = super::super::touchpad::mode();
-        let mut touchpad = super::super::touchpad::TouchpadTracker::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
             (
@@ -1852,8 +1791,7 @@ mod host {
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
-                touchpad.reset();
-                set(None, Some(None));
+                set(None);
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -1866,48 +1804,13 @@ mod host {
             }
             let report = &reports.input[..got as usize];
             // The adapter without a pad: nothing held, and no pad listed.
-            let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
-                touchpad.reset();
-                pulse_update = Some(None);
                 Some(None)
             } else {
-                parse(kind, report, bluetooth).map(|mut state| {
-                    if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
-                        let packets =
-                            super::super::touchpad::parse_report(kind, report, bluetooth);
-                        let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
-                        let now = Instant::now();
-                        let out = touchpad.update(
-                            touchpad_mode,
-                            &packets,
-                            click_held,
-                            crate::mouselook::map_active(),
-                            false, // VODKA: no F10 settings overlay
-                            now,
-                        );
-                        if out.click_as_menu {
-                            apply_split_click(&mut state, create_held);
-                        }
-                        // VODKA: the map's touchpad pan and pinch zoom are not
-                        // ported (VODKA's map hooks differ from LarpCity's
-                        // `mapmouse`); on the map the touchpad does nothing.
-                        let _ = (out.map_pan, out.map_zoom);
-                        if out.clear_pulse {
-                            pulse_update = Some(None);
-                        }
-                        if out.pulse_buttons != 0 {
-                            pulse_update = Some(Some((
-                                out.pulse_buttons,
-                                now + super::super::touchpad::PULSE_DURATION,
-                            )));
-                        }
-                    }
-                    Some(state)
-                })
+                parse(kind, report, bluetooth).map(Some)
             };
             if let Some(state) = state
-                && let Some(asked) = set(state, pulse_update)
+                && let Some(asked) = set(state)
             {
                 request = asked;
             }
@@ -2702,90 +2605,6 @@ mod tests {
     }
 
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn live_lightbar_override_updates_and_returns_to_dynamic() {
-        let _guard = STATE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                *LIVE_LIGHTBAR
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                *TITLE_LIGHTBAR
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
-        }
-        let _reset = Reset;
-
-        set_live_lightbar(Some("off"));
-        assert_eq!(lightbar(), Some([0, 0, 0]));
-        set_live_lightbar(Some("magenta"));
-        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_MAGENTA));
-        set_live_lightbar(Some("blue"));
-        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
-        set_live_lightbar(Some("dynamic"));
-        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
-        *TITLE_LIGHTBAR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(title_presets::LIGHTBAR_RED);
-        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn live_trigger_intensity_scales_and_releases_active_effects() {
-        use std::sync::atomic::Ordering;
-
-        let _guard = STATE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
-                RELEASING.store(false, Ordering::Release);
-                CONNECTED_NOW.store(false, Ordering::Release);
-                sync_active_hooks();
-                clear_effects();
-            }
-        }
-        let _reset = Reset;
-
-        CONNECTED_NOW.store(true, Ordering::Release);
-        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
-            start: 2,
-            end: 6,
-            strength: 8,
-        });
-        *HOOKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers {
-            left: [0; 11],
-            right: weapon,
-        };
-
-        set_live_trigger_intensity("strong");
-        assert_eq!(triggers().right[3], 7);
-        set_live_trigger_intensity("medium");
-        assert_eq!(triggers().right[3], 4);
-        set_live_trigger_intensity("weak");
-        assert_eq!(triggers().right[3], 2);
-        set_live_trigger_intensity("off");
-        assert_eq!(triggers(), Triggers::default());
-        assert_eq!(
-            resolve_trigger_transition(Triggers { left: [0; 11], right: weapon }, triggers()).right,
-            effect_off()
-        );
-        // Switching back to strong restores the original full-strength effect immediately.
-        set_live_trigger_intensity("strong");
-        assert_eq!(triggers().right, weapon);
-    }
 
     #[cfg(windows)]
     #[test]

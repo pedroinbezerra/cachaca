@@ -341,7 +341,10 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
         let buffer = get::<usize>(source + 0x10);
         let mut init = [0u8; 0x28];
         if buffer != 0 {
-            let memory = larp_hle::pieces::alias_source(buffer, u64::from(size)).unwrap_or(get::<u64>(buffer + 0x18));
+            let memory = larp_hle::pieces::alias_source(buffer, u64::from(size)).unwrap_or_else(|| {
+                let memory = get::<u64>(buffer + 0x18);
+                larp_gpu::atalho::na_placa(memory as usize).unwrap_or(memory)
+            });
             init[0x10..0x18].copy_from_slice(&memory.to_le_bytes());
             init[0x18..0x20].copy_from_slice(&u64::from(size).to_le_bytes());
         } else {
@@ -394,7 +397,10 @@ extern "system" fn lock(lock: usize) -> u64 {
     let ok = unsafe { lock_resource(lock) };
     if ok && WCHEAP_LOCKS.load(Ordering::Relaxed) {
         // SAFETY: as above.
-        larp_hle::wcheap::locked(unsafe { crate::hooks::lock_at(lock as *const u8) });
+        if let Some(card) = larp_hle::wcheap::locked(unsafe { crate::hooks::lock_at(lock as *const u8) }) {
+            // SAFETY: the lock's pointer, which the title takes after this.
+            unsafe { put::<usize>(lock, card) };
+        }
     }
     u64::from(ok)
 }
@@ -509,7 +515,11 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Err(format!("the load at title+{:#x} is not the code the table names (pieces)", l.rva));
     }
     let _ = AT.set(At { p, base });
-    larp_hle::pieces::classes(base + p.globals.placed_vtable, base + p.globals.vertex_vtable);
+    larp_hle::pieces::classes(
+        base + p.globals.placed_vtable,
+        base + p.globals.vertex_vtable,
+        base + p.globals.instances_vtable,
+    );
     for l in p.loads {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, the bytes compared above, the same length; no title code
