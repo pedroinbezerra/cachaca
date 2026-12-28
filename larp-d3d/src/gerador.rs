@@ -11,7 +11,7 @@ use ash::vk::{self, AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as 
 use larp_vk::{R, entre::{Entre, GUARDA}, fila::{Cerca, Fila}, tela::{IMAGENS, Tela, Vez}};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering::Relaxed}},
+    sync::{Arc, Condvar, Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -21,6 +21,15 @@ use crate::lista::fila::Marca;
 const CORTE: f32 = 0.08;
 /// Um intervalo maior é uma parada, não um ritmo.
 const PARADA: Duration = Duration::from_millis(120);
+
+/// Quanto o jogo esperou por uma imagem livre, em ns: só para o diagnóstico.
+static ESPERADO: AtomicU64 = AtomicU64::new(0);
+
+/// `VODKA_ESPERA_GERADOR=0`: a fila do jogo espera na placa, como antes.
+fn espera_aqui() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("VODKA_ESPERA_GERADOR").map_or(true, |v| v.trim() != "0"))
+}
 
 struct Dentro {
     tela: Mutex<Tela>,
@@ -102,6 +111,17 @@ impl Gerador {
         self.n += 1;
         // A imagem guardava o de três atrás, usado até o par seguinte sair.
         let antes = self.n.saturating_sub(GUARDA as u64 - 1);
+        // Quem libera a imagem é a nossa thread. Com a espera na placa, a fila
+        // do jogo ficaria presa a um sinal do processador, e com ela tudo o que
+        // o driver recebe depois. O prazo é só para nunca parar o jogo aqui.
+        if espera_aqui() {
+            let b = &placa().base;
+            if self.d.livres.valor(b) < antes {
+                let t = Instant::now();
+                let _ = self.d.livres.espera(b, antes, 2_000_000_000);
+                ESPERADO.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            }
+        }
         (self.quadros[self.n as usize % GUARDA], (self.d.livres.0, antes), (self.d.prontos.0, self.n))
     }
     /// A cópia do último `proximo` foi enviada.
@@ -283,7 +303,7 @@ fn trabalha(d: &Dentro, mut entre: Entre) -> Entre {
                 d.refaz.store(true, Relaxed);
             }
             if diagnostico::ligado() && contado.elapsed().as_secs() >= 30 {
-                eprintln!("larp-d3d: gerador: {feitos} quadros do meio, {pulados} sem, ritmo do jogo {:.1} ms", ritmo.as_secs_f64() * 1e3);
+                eprintln!("larp-d3d: gerador: {feitos} quadros do meio, {pulados} sem, ritmo do jogo {:.1} ms, espera de imagem {:.1} ms por segundo", ritmo.as_secs_f64() * 1e3, ESPERADO.swap(0, Relaxed) as f64 / 1e6 / contado.elapsed().as_secs_f64());
                 (feitos, pulados, contado) = (0, 0, Instant::now());
             }
             Ok(())

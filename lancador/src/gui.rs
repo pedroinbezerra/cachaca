@@ -11,7 +11,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::{
-    Abertura, Mode, REABERTURAS, com_prioridade, config_path, config_value, expand_home, game_title, sem_limite, medidor_disponivel, prepared_command, rebar_on,
+    Abertura, DLSS, Mode, REABERTURAS, dlss_falta, com_prioridade, config_path, config_value, expand_home, game_title, sem_limite, medidor_disponivel, prepared_command, rebar_on,
     resolve_game, set_config_value, set_sem_limite,
 };
 
@@ -27,6 +27,8 @@ pub fn run(prepara: bool) -> Result<(), String> {
         medidor: config_value(&path, "medidor").is_some_and(|v| matches!(v.as_str(), "true" | "1" | "sim")),
         medidor_ok: medidor_disponivel(),
         gerador: config_value(&path, "gerador").is_some_and(|v| matches!(v.as_str(), "true" | "1" | "sim")),
+        dlss: config_value(&path, "dlss").unwrap_or_else(|| DLSS[0].0.into()),
+        dlss_falta: dlss_falta(),
         simula_vram: config_value(&path, "simula_vram").unwrap_or_else(|| "0".into()),
         desenvolvedor: config_value(&path, "desenvolvedor").is_some_and(|v| matches!(v.as_str(), "true" | "1" | "sim")),
         rebar_off: rebar_on() == Some(false),
@@ -71,7 +73,7 @@ fn janela(app: &Arc<Mutex<App>>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("lancador")
-            .with_inner_size([360.0, 362.0])
+            .with_inner_size([360.0, 390.0])
             .with_resizable(false),
         ..Default::default()
     };
@@ -139,6 +141,10 @@ struct App {
     sem_limite: bool,
     medidor: bool,
     gerador: bool,
+    /// O nível escolhido, um dos nomes de `DLSS`.
+    dlss: String,
+    /// O que impede o DLSS neste PC.
+    dlss_falta: Option<&'static str>,
     /// VRAM simulada, em GB ("0": desligada).
     simula_vram: String,
     desenvolvedor: bool,
@@ -220,8 +226,9 @@ impl App {
             }
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(match kind {
-            Kind::Prepare => crate::erros_do_preparo(&self.path, self.retomadas > 0),
-            Kind::Play => Stdio::null(),
+            Kind::Prepare => crate::erros_em(&self.path, "preparo-erros.log", self.retomadas > 0),
+            // As pilhas de um travamento saem por aqui.
+            Kind::Play => crate::erros_em(&self.path, "jogo-erros.log", false),
         });
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -378,6 +385,24 @@ impl App {
                 self.gerador = !self.gerador;
                 self.status = e;
             }
+            let hint = "O DLSS da NVIDIA monta a imagem final no lugar do método do jogo. Do DLAA ao Ultra, o jogo desenha cada vez menor: a placa trabalha menos e a imagem perde detalhe. Qualidade desenha no mesmo tamanho de hoje. Vale na próxima vez que o jogo abrir.";
+            ui.horizontal(|ui| {
+                ui.label("DLSS:").on_hover_text(hint);
+                let atual = DLSS.iter().find(|n| self.dlss_falta.is_none() && n.0 == self.dlss).unwrap_or(&DLSS[0]);
+                ui.add_enabled_ui(self.dlss_falta.is_none(), |ui| {
+                    let caixa = egui::ComboBox::from_id_salt("dlss").width(170.0).selected_text(atual.1).show_ui(ui, |ui| {
+                        for (valor, nome) in DLSS {
+                            if ui.selectable_label(valor == atual.0, nome).clicked() && valor != atual.0 {
+                                match set_config_value(&self.path, "dlss", valor) {
+                                    Ok(()) => self.dlss = valor.to_string(),
+                                    Err(e) => self.status = e,
+                                }
+                            }
+                        }
+                    });
+                    caixa.response.on_hover_text(hint).on_disabled_hover_text(self.dlss_falta.unwrap_or(hint));
+                });
+            });
             let hint = "Para ver como o jogo roda numa placa menor: liga todas as economias de memória, inclusive as que podem mostrar manchas pretas piscando, e limita a VRAM do jogo. O processador e a RAM continuam os deste PC. Para jogar normalmente, deixe em Não.";
             ui.horizontal(|ui| {
                 ui.label("Simular placa menor:").on_hover_text(hint);

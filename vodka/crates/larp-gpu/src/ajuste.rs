@@ -6,6 +6,8 @@
 //! `22f4971293b8fdcc` (`CS_TAA2_Resolve`): a marca de material "não segurar"
 //! só desfaz a trava contra piscada quando cobre metade da área, e não num
 //! ponto menor que um pixel (luz de casa ao longe).
+//! A máscara do foco (720p) é gravada no pixel dela, e não no da tela
+//! (1080p): antes saía ampliada 1,5x e cortada.
 use std::collections::HashMap;
 use std::sync::OnceLock;
 

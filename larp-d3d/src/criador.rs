@@ -5,6 +5,7 @@ mod capacidades;
 mod cerca;
 pub use cerca::AVISOS;
 mod descritores;
+pub use descritores::para_dlss;
 mod dispositivo;
 mod mapa;
 pub(crate) mod objeto;

@@ -63,6 +63,22 @@ pub fn copia_regioes(l: &ID3D12GraphicsCommandList, para: &ID3D12Resource, de: &
     Ok(())
 }
 
+/// Uma ampliação do DLSS nesta lista. Com outro `molde`, cria o recurso antes
+/// e o devolve em `d`; o antigo tem de viver até as listas dele rodarem.
+/// # Safety
+/// O NGX está ligado e os recursos vivem até a lista rodar.
+pub unsafe fn dlss(l: &ID3D12GraphicsCommandList, d: &mut Option<std::sync::Arc<larp_vk::dlss::Dlss>>, molde: larp_vk::dlss::Molde, q: &larp_vk::dlss::Quadro) -> std::result::Result<(), String> {
+    let l = l.cast_object_ref::<Comandos>().map_err(|e| e.to_string())?.l();
+    // SAFETY: a de quem chama.
+    unsafe {
+        let feito = match d {
+            Some(x) if x.molde == molde => x,
+            _ => d.insert(std::sync::Arc::new(larp_vk::dlss::Dlss::novo(l, molde)?)),
+        };
+        feito.amplia(l, q)
+    }
+}
+
 /// Ver `copias::sobe`.
 pub fn sobe_textura(l: &ID3D12GraphicsCommandList, para: &ID3D12Resource, de: &ID3D12Resource, lugares: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]) -> Result<bool> {
     Ok(copias::sobe(l.cast_object_ref::<Comandos>()?.l(), criador::recurso(para), criador::recurso(de), lugares))

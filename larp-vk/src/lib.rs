@@ -1,6 +1,7 @@
 //! A base do jogo em Vulkan, sem D3D12: um dispositivo nosso, memória com
 //! endereço, e as duas tabelas do console (recursos e samplers) como
 //! descritores escritos direto na memória da placa.
+pub mod dlss;
 pub mod formato;
 pub mod imagem;
 pub mod esparsa;
@@ -118,9 +119,12 @@ impl Base {
                 de_inst.push(khr::win32_surface::NAME.as_ptr());
             }
             let cores = ext::swapchain_colorspace::NAME;
-            if entry.enumerate_instance_extension_properties(None)?.iter().any(|e| e.extension_name_as_c_str() == Ok(cores)) {
+            let [quer_inst, quer_dev] = dlss::extensoes();
+            let tem_inst = entry.enumerate_instance_extension_properties(None)?;
+            if tem_inst.iter().any(|e| e.extension_name_as_c_str() == Ok(cores)) {
                 de_inst.push(cores.as_ptr());
             }
+            de_inst.extend(dlss::que_faltam(quer_inst, &tem_inst, &de_inst));
             let inst = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&de_inst), None)?;
             let fis = inst
                 .enumerate_physical_devices()?
@@ -188,7 +192,8 @@ impl Base {
                 }
             }
             let extra = OPCIONAIS.map(|n| tem.iter().any(|e| e.extension_name_as_c_str() == Ok(n)));
-            let nomes: Vec<_> = PRECISAS.iter().chain(OPCIONAIS.iter().zip(extra).filter(|x| x.1).map(|x| x.0)).map(|n| n.as_ptr()).chain(falha::pasta().iter().flat_map(|_| [ash::nv::device_diagnostic_checkpoints::NAME.as_ptr(), ext::device_fault::NAME.as_ptr()])).collect();
+            let mut nomes: Vec<_> = PRECISAS.iter().chain(OPCIONAIS.iter().zip(extra).filter(|x| x.1).map(|x| x.0)).map(|n| n.as_ptr()).chain(falha::pasta().iter().flat_map(|_| [ash::nv::device_diagnostic_checkpoints::NAME.as_ptr(), ext::device_fault::NAME.as_ptr()])).collect();
+            nomes.extend(dlss::que_faltam(quer_dev, &tem, &nomes));
             // O mesmo tipo nas duas extensões; os shaders do jogo derivam em linha.
             let mut derivadas = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default().compute_derivative_group_linear(true).compute_derivative_group_quads(true);
             let mut sobra = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default().dynamic_rendering_unused_attachments(true);

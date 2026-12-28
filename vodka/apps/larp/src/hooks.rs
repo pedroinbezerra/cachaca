@@ -2092,20 +2092,71 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
     }
 }
 
-/// The title's upscaler pick as it was.
+/// The title's upscaler pick as it was, and where its caps are.
 static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
+static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_upscaler_pick_mode() -> u32`: Series S picks `FFX_FSR4`
 /// (7), whose Xbox ACO shaders do not run here, so it gets the title's own
-/// TAAU (6). Every other pick stands.
+/// TAAU (6). Every other pick stands. With DLSS on (`larp_gpu::dlss`) that
+/// path is answered by it, on both consoles.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
     let original: extern "system" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
-    match original() {
-        7 => 6,
-        picked => picked,
+    let picked = original();
+    if larp_gpu::dlss::ligado().is_none() {
+        return if picked == 7 { 6 } else { picked };
     }
+    // The caps are filled by the call above; 0x40 is what the title itself
+    // asks before it takes this path.
+    // SAFETY: the title's global, a byte in its mapped image.
+    let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
+    if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+}
+
+/// `frame_upscaler_fsr_render_size` as it was.
+static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// The function itself, then the size the DLSS level renders at.
+extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+    // SAFETY: what the detour stored before this could be reached.
+    let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
+    let result = original(fsr, width, height, out_width, out_height);
+    let Some(level) = larp_gpu::dlss::ligado() else { return result };
+    let [w, h] = level.desenho([out_width, out_height]);
+    // SAFETY: the two results the title's function has just written.
+    unsafe {
+        width.write(w);
+        height.write(h);
+    }
+    h
+}
+
+/// The title's four FidelityFX imports answered by DLSS, and the size it
+/// renders at. Everything is checked before anything is changed; an error
+/// leaves the title's own upscaler.
+pub fn dlss(image: &larp_loader::LoadedImage, mode: &larp_game::hooks::UpscalerMode) -> Result<larp_gpu::dlss::Nivel, String> {
+    use larp_gpu::dlss;
+    const DLL: &str = "amd_fidelityfx_loader_xbox";
+    let imports = [
+        ("ffxCreateContext", dlss::cria as *const () as usize),
+        ("ffxDestroyContext", dlss::destroi as *const () as usize),
+        ("ffxDispatch", dlss::amplia as *const () as usize),
+        ("ffxQuery", dlss::pergunta as *const () as usize),
+    ];
+    if let Some((name, _)) = imports.iter().find(|(name, _)| image.bound_import(DLL, name).is_none()) {
+        return Err(format!("o jogo não chama {name}"));
+    }
+    let f = &mode.render_size;
+    // SAFETY: the table is for this exact image (its hash), and no title code runs yet.
+    unsafe { larp_loader::detour(image.base() + f.rva, f.entry, f.rip_relative, fsr_render_size as *const () as usize, &FSR_RENDER_SIZE) }
+        .map_err(|e| format!("o tamanho do desenho não foi trocado: {e}"))?;
+    for (name, entry) in imports {
+        image.hook_import(DLL, name, entry).map_err(|e| format!("{name} não foi trocada: {e}"))?;
+    }
+    dlss::prepara()
 }
 
 /// The calling thread's block of the title's static thread-local data.
@@ -2128,6 +2179,7 @@ pub(crate) fn title_tls_block() -> usize {
 /// Detours `frame_upscaler_pick_mode`, so Series S (`FFX_FSR4`) falls back
 /// cleanly to the title's native TAAU (6).
 pub fn upscaler_fallback(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
     let f = &mode.pick;
     let entry = upscaler_mode_picked as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at

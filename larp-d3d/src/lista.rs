@@ -5,7 +5,7 @@ mod comandos;
 mod copias;
 pub(crate) mod fila;
 
-pub use comandos::{copia_regioes, sobe_textura};
+pub use comandos::{copia_regioes, dlss, sobe_textura};
 pub use fila::{envios, sinal_vem};
 
 use crate::comum::placa;

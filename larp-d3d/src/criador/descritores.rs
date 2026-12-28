@@ -191,6 +191,16 @@ fn view(r: &RecursoCom, dxgi: u32, tipo: vk::ImageViewType, uso: vk::ImageUsageF
     let v = r.views.acha_ou(chave, || unsafe { b.view_desde(i, dxgi, tipo, uso, m, c, ordem, menor) }, |v| unsafe { b.dev.destroy_image_view(v, None) }).ok()?;
     Some((v, vk::ImageSubresourceRange { aspect_mask: partes(i.formato), base_mip_level: m.0, level_count: m.1, base_array_layer: c.0, layer_count: c.1 }))
 }
+/// A imagem inteira, para o DLSS ler ou escrever.
+pub fn para_dlss(r: &ID3D12Resource, escreve: bool) -> Option<larp_vk::dlss::Imagem> {
+    let r = super::recurso_com(r);
+    let Corpo::Imagem(i) = &r.dentro.corpo else { return None };
+    let uso = if escreve { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED };
+    // Cada componente no seu lugar.
+    let (v, mut faixa) = view(r, 0, V::TYPE_2D, uso, (0, 1), (0, 1), 0b011_010_001_000, 0.0)?;
+    faixa.aspect_mask &= vk::ImageAspectFlags::COLOR | vk::ImageAspectFlags::DEPTH;
+    Some(larp_vk::dlss::Imagem { view: v, imagem: i.imagem, faixa, formato: i.formato, tamanho: [i.pedido.largura, i.pedido.altura], escreve })
+}
 fn imagem(em: H, v: Option<vk::ImageView>, escreve: bool) {
     let i = v.map(|v| vk::DescriptorImageInfo { image_view: v, image_layout: vk::ImageLayout::GENERAL, ..Default::default() });
     let p = i.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);

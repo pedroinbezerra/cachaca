@@ -302,6 +302,13 @@ pub fn run(
     // textures, including the first water readback. Stop before spawn_main
     // with the original initialization error instead of aborting there.
     larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
+    if larp_gpu::dlss::quer() {
+        let mode = larp_game::hooks::hooks(&hash).and_then(|h| h.upscaler_mode).ok_or_else(|| "esta versão do jogo não é conhecida".to_owned());
+        match mode.and_then(|mode| crate::hooks::dlss(&image, &mode)) {
+            Ok(level) => tracing::info!("DLSS: ligado, {level:?}"),
+            Err(why) => tracing::warn!("DLSS: desligado, {why}; o jogo amplia do jeito dele"),
+        }
+    }
     crate::translate::activate_startup_journal(temp.with_file_name("crashes.log"))?;
     apply_denoiser_patches(&hash, image.base());
     crate::hooks::view_pool_free(&hash, image.base());

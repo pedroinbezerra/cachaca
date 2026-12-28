@@ -50,6 +50,10 @@ medidor = false
 # Gerador de quadros: mostra um quadro feito pela placa entre dois do jogo.
 gerador = false
 
+# DLSS (só placas NVIDIA RTX): desligado, dlaa, qualidade, equilibrado, desempenho ou ultra.
+# Pede o arquivo nvngx_dlss.dll da NVIDIA na pasta ~/.local/share/lancador/dlss.
+dlss = desligado
+
 # Simula uma placa menor: toda economia de memória ligada e o jogo limitado a esta VRAM, em GB (8 ou 6; 0 desliga).
 # Pode mostrar manchas pretas piscando.
 simula_vram = 0
@@ -82,6 +86,8 @@ struct Config {
     skip_intro: bool,
     medidor: bool,
     gerador: bool,
+    /// Um dos nomes de `DLSS`, com tudo o que ele precisa já no lugar.
+    dlss: Option<&'static str>,
     /// VRAM simulada, em MB.
     simula_vram: Option<u64>,
     desenvolvedor: bool,
@@ -377,11 +383,11 @@ pub(crate) fn falta_preparar(path: &Path) -> bool {
     load_config(path).is_ok_and(|c| fs::read_to_string(c.cache_dir.join("preparado")).ok() != marca_do_runtime(&c))
 }
 
-/// Onde ficam as mensagens de erro do preparador; `soma` guarda as anteriores.
-pub(crate) fn erros_do_preparo(path: &Path, soma: bool) -> Stdio {
+/// Guarda as mensagens de erro em `nome`; `soma` mantém as anteriores.
+pub(crate) fn erros_em(path: &Path, nome: &str, soma: bool) -> Stdio {
     let Ok(c) = load_config(path) else { return Stdio::null() };
     let _ = fs::create_dir_all(&c.cache_dir);
-    let onde = c.cache_dir.join("preparo-erros.log");
+    let onde = c.cache_dir.join(nome);
     fs::OpenOptions::new().create(true).write(true).append(soma).truncate(!soma).open(onde).map_or_else(|_| Stdio::null(), Stdio::from)
 }
 pub(crate) fn anota_parada(path: &Path, texto: &str) {
@@ -399,6 +405,31 @@ pub(crate) fn anota_preparado(path: &Path) {
     {
         let _ = fs::write(c.cache_dir.join("preparado"), m);
     }
+}
+
+/// Os níveis do DLSS, como vão na configuração, e o nome de cada um na janela.
+pub(crate) const DLSS: [(&str, &str); 6] = [
+    ("desligado", "Desligado"),
+    ("dlaa", "DLAA (melhor imagem)"),
+    ("qualidade", "Qualidade"),
+    ("equilibrado", "Equilibrado"),
+    ("desempenho", "Desempenho"),
+    ("ultra", "Ultra desempenho"),
+];
+fn nivel_dlss(v: &str) -> Option<&'static str> {
+    DLSS[1..].iter().find(|n| n.0 == v.trim()).map(|n| n.0)
+}
+/// Onde quem usa o DLSS põe o arquivo que baixou da NVIDIA.
+pub(crate) fn dlss_dir() -> Result<PathBuf, String> {
+    Ok(xdg("XDG_DATA_HOME", ".local/share")?.join("lancador/dlss"))
+}
+/// O que impede o DLSS neste PC.
+pub(crate) fn dlss_falta() -> Option<&'static str> {
+    if !Path::new("/proc/driver/nvidia").exists() {
+        return Some("O DLSS só funciona em placas NVIDIA RTX.");
+    }
+    let ha = dlss_dir().is_ok_and(|d| d.join("nvngx_dlss.dll").is_file());
+    (!ha).then_some("Falta o arquivo nvngx_dlss.dll. Baixe-o do GitHub oficial da NVIDIA (NVIDIA/DLSS, pasta lib/Windows_x86_64/rel) e ponha em ~/.local/share/lancador/dlss.")
 }
 
 /// O MangoHud oficial está instalado (camada Vulkan do usuário ou do sistema)?
@@ -527,6 +558,7 @@ fn load_config(path: &Path) -> Result<Config, String> {
         skip_intro: get("skip_intro").map_or(true, yes),
         medidor: get("medidor").is_some_and(yes),
         gerador: get("gerador").is_some_and(yes),
+        dlss: get("dlss").and_then(|v| nivel_dlss(&v)).filter(|_| dlss_falta().is_none()),
         simula_vram: get("simula_vram").and_then(|v| vram_simulada(&v)),
         desenvolvedor: get("desenvolvedor").is_some_and(yes),
         gasta_mais: get("gasta_mais").is_none_or(yes),
@@ -784,6 +816,10 @@ fn build_command(c: &Config, game: &Path, runtime_exe: &Path, mode: &Mode) -> Re
     if matches!(mode, Mode::Play) && c.gerador {
         env.push(("VODKA_QUADROS", "1".into()));
     }
+    if let Some(nivel) = c.dlss.filter(|_| matches!(mode, Mode::Play)) {
+        env.push(("VODKA_DLSS", nivel.into()));
+        env.push(("VODKA_DLSS_PASTA", win(&dlss_dir()?)));
+    }
     // O container do Steam Runtime só enxerga /home, /tmp etc. por padrão.
     let outside: Vec<String> = [&c.runtime, &c.data_dir, &c.cache_dir, &c.prefix, &game_dir.to_path_buf()]
         .iter()
@@ -954,6 +990,12 @@ mod tests {
         let _ = outro.wait();
     }
 
+    #[test]
+    fn dlss_so_com_um_nivel_conhecido() {
+        assert_eq!(nivel_dlss("qualidade"), Some("qualidade"));
+        assert_eq!(nivel_dlss("desligado"), None);
+        assert_eq!(nivel_dlss("true"), None);
+    }
     #[test]
     fn simula_so_8_ou_6_gb() {
         assert_eq!(["8", " 6 ", "0", "", "16"].map(super::vram_simulada), [Some(8192), Some(6144), None, None, None]);

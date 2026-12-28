@@ -9,3 +9,10 @@ pub mod lista;
 pub mod tela;
 
 pub use larp_vk::shader::VERSAO as VERSAO_DA_CONVERSAO;
+pub use larp_vk::dlss;
+
+/// Liga o DLSS à placa que já está em uso.
+pub fn prepara_dlss() -> Result<(), String> {
+    // SAFETY: a placa vive com o processo.
+    unsafe { dlss::prepara(&comum::placa().base) }
+}

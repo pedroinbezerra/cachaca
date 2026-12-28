@@ -711,6 +711,26 @@ impl<'b> Lista<'b> {
         }
     }
 
+    /// Outra biblioteca gravou computação nesta lista, com pipeline, tabelas e
+    /// parâmetros dela: os do jogo voltam antes do próximo comando dele.
+    pub(crate) fn estrangeira(&mut self) {
+        for (l, ponto) in self.lados.iter_mut().zip(PONTO) {
+            if l.pipeline != vk::Pipeline::null() {
+                // SAFETY: lista aberta, fora de um passe; o pipeline é o que já estava posto.
+                unsafe { self.b.dev.cmd_bind_pipeline(self.c, ponto, l.pipeline) };
+            }
+            l.tabelas = true;
+            if let Some((r, _)) = &l.raiz {
+                l.sujas = (0, r.enviadas());
+            }
+        }
+        self.heaps_sujos = true;
+    }
+    /// O que vem depois espera tudo o que veio antes.
+    pub(crate) fn tudo_espera(&mut self) {
+        self.barreira((S::ALL_COMMANDS, A::MEMORY_WRITE), (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE));
+    }
+
     /// As imagens nunca mudam de disposição: toda barreira é só uma espera.
     /// Fica guardada até o próximo comando, junto das vizinhas; a que nada
     /// acrescenta às últimas é esquecida.

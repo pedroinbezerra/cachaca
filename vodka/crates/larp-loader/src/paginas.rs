@@ -254,6 +254,10 @@ fn rodadas(vigiada: fn(usize) -> bool, consultadas: fn() -> u32) {
     let Ok(mut presentes) = fs::File::open(format!(r"Z:\proc\{pid}\pagemap")) else { return };
     // Quantas vezes o Linux recusou cada uma: insistir faz ele remexer a RAM à toa.
     let (mut feitas, mut negadas, mut folga) = (HashSet::new(), HashMap::<usize, u8>::new(), FOLGA);
+    // Sem blocos de 2 MB livres, o Linux remexe a RAM a cada pedido e recusa: depois de tantas recusas seguidas
+    // a rodada acaba, e a próxima demora o dobro.
+    const SEGUIDAS: u32 = 16;
+    let mut pausa = 1;
     sleep(Duration::from_secs(25));
     for rodada in 0u32.. {
         // O jogo devolve e pede memória de novo: de tempos em tempos, tudo é visto outra vez.
@@ -263,7 +267,7 @@ fn rodadas(vigiada: fn(usize) -> bool, consultadas: fn() -> u32) {
         }
         let antes = std::time::Instant::now();
         let Ok(mapa) = mapas() else { return };
-        let (mut juntas, mut recusadas, mut puladas, mut erro) = (0, 0, 0, 0);
+        let (mut juntas, mut recusadas, mut puladas, mut erro, mut seguidas) = (0, 0, 0, 0, 0);
         for p in janelas(&mapa) {
             if feitas.contains(&p) || negadas.get(&p).is_some_and(|&n| n > 1) {
                 continue;
@@ -292,9 +296,14 @@ fn rodadas(vigiada: fn(usize) -> bool, consultadas: fn() -> u32) {
             if r == 0 {
                 (juntas, folga) = (juntas + 1, folga - buracos);
                 feitas.insert(p);
+                seguidas = 0;
             } else {
                 (recusadas, erro) = (recusadas + 1, r);
                 *negadas.entry(p).or_default() += 1;
+                seguidas += 1;
+                if seguidas == SEGUIDAS {
+                    break;
+                }
             }
             // Cada uma segura a memória do processo por um instante: nunca em rajada.
             sleep(Duration::from_millis(2));
@@ -305,7 +314,8 @@ fn rodadas(vigiada: fn(usize) -> bool, consultadas: fn() -> u32) {
             tracing::info!(juntas, recusadas, erro, puladas, consultadas = consultadas(), gastos_mb, ms, "dados em paginas de 2 MB");
         }
         // Quase tudo se junta nas primeiras; depois só o que o jogo pedir de novo.
-        sleep(Duration::from_secs(if rodada < 4 { 20 } else { 60 }));
+        pausa = if seguidas == SEGUIDAS { (pausa * 2).min(16) } else { 1 };
+        sleep(Duration::from_secs(if rodada < 4 { 20 } else { 60 } * pausa));
     }
 }
 
